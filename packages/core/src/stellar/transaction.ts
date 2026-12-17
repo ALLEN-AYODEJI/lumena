@@ -252,6 +252,295 @@ export function buildFeeBump(opts: BuildFeeBumpOpts): FeeBumpTransaction {
   return feeBump;
 }
 
+export type TransactionSubmissionStatus =
+  | "pending"
+  | "confirmed"
+  | "failed"
+  | "unknown";
+
+export type TransactionSubmissionErrorCode =
+  | "INVALID_TRACKER_OPTIONS"
+  | "INVALID_TRANSACTION_HASH"
+  | "INVALID_POLL_INTERVAL"
+  | "INVALID_TIMEOUT"
+  | "INVALID_STREAM"
+  | "SUBMISSION_FAILED"
+  | "TRACKING_TIMEOUT"
+  | "TRACKING_FAILED";
+
+/**
+ * Typed error thrown by the transaction submission tracker.
+ *
+ * Failure semantics are explicit: malformed options fail closed with a
+ * validation code, submission errors surface as `SUBMISSION_FAILED`, and
+ * exhausted polling budgets surface as `TRACKING_TIMEOUT` (the transaction
+ * state is reported as `unknown` rather than assumed failed).
+ */
+export class TransactionSubmissionError extends Error {
+  public readonly code: TransactionSubmissionErrorCode;
+  public readonly cause?: unknown;
+
+  constructor(
+    code: TransactionSubmissionErrorCode,
+    message: string,
+    cause?: unknown,
+  ) {
+    super(message);
+    this.name = "TransactionSubmissionError";
+    this.code = code;
+    this.cause = cause;
+    Object.setPrototypeOf(this, TransactionSubmissionError.prototype);
+  }
+}
+
+export interface TransactionSubmissionResult {
+  status: TransactionSubmissionStatus;
+  hash: string;
+  /** Ledger sequence in which the transaction was included, when confirmed. */
+  ledger?: number;
+  /** Result code reported by the network, when available. */
+  resultCode?: string;
+  /** Human-readable failure detail, when the transaction failed. */
+  error?: string;
+}
+
+export interface TransactionStatusResponse {
+  status: TransactionSubmissionStatus;
+  ledger?: number;
+  resultCode?: string;
+  error?: string;
+}
+
+export interface TransactionSubmissionTrackerOptions {
+  /**
+   * Submits the signed transaction envelope to the network. Implementations
+   * are responsible for their own signing and network validation boundaries;
+   * the tracker never signs or re-validates the envelope.
+   */
+  submit: (signedXdr: string) => Promise<unknown>;
+  /**
+   * Fetches the current status of a transaction by hash. Return `pending` while
+   * the transaction is not yet included in a ledger.
+   */
+  getStatus: (hash: string) => Promise<TransactionStatusResponse>;
+  /** Polling interval in milliseconds. Defaults to 1000. */
+  pollIntervalMs?: number;
+  /** Maximum time to wait for a final state in milliseconds. Defaults to 60000. */
+  timeoutMs?: number;
+  /** Optional abort signal to cancel tracking. */
+  signal?: AbortSignal;
+  /** Optional clock injection for deterministic tests. */
+  now?: () => number;
+  /** Optional sleep injection for deterministic tests. */
+  sleep?: (ms: number) => Promise<void>;
+}
+
+const DEFAULT_POLL_INTERVAL_MS = 1000;
+const DEFAULT_TRACKING_TIMEOUT_MS = 60000;
+
+function validateTrackerOptions(
+  opts: unknown,
+): TransactionSubmissionTrackerOptions {
+  if (opts === null || typeof opts !== "object") {
+    throw new TransactionSubmissionError(
+      "INVALID_TRACKER_OPTIONS",
+      `tracker options must be an object, received ${opts === null ? "null" : typeof opts}`,
+    );
+  }
+  const { submit, getStatus, pollIntervalMs, timeoutMs, signal, now, sleep } =
+    opts as TransactionSubmissionTrackerOptions;
+
+  if (typeof submit !== "function") {
+    throw new TransactionSubmissionError(
+      "INVALID_TRACKER_OPTIONS",
+      "submit must be a function",
+    );
+  }
+  if (typeof getStatus !== "function") {
+    throw new TransactionSubmissionError(
+      "INVALID_TRACKER_OPTIONS",
+      "getStatus must be a function",
+    );
+  }
+  if (pollIntervalMs !== undefined) {
+    if (
+      typeof pollIntervalMs !== "number" ||
+      !Number.isFinite(pollIntervalMs) ||
+      !Number.isInteger(pollIntervalMs) ||
+      pollIntervalMs <= 0
+    ) {
+      throw new TransactionSubmissionError(
+        "INVALID_POLL_INTERVAL",
+        `pollIntervalMs must be a positive integer, received ${String(pollIntervalMs)}`,
+      );
+    }
+  }
+  if (timeoutMs !== undefined) {
+    if (
+      typeof timeoutMs !== "number" ||
+      !Number.isFinite(timeoutMs) ||
+      timeoutMs <= 0
+    ) {
+      throw new TransactionSubmissionError(
+        "INVALID_TIMEOUT",
+        `timeoutMs must be a positive finite number, received ${String(timeoutMs)}`,
+      );
+    }
+  }
+  if (signal !== undefined && !(signal instanceof AbortSignal)) {
+    throw new TransactionSubmissionError(
+      "INVALID_TRACKER_OPTIONS",
+      "signal must be an AbortSignal",
+    );
+  }
+  if (now !== undefined && typeof now !== "function") {
+    throw new TransactionSubmissionError(
+      "INVALID_TRACKER_OPTIONS",
+      "now must be a function",
+    );
+  }
+  if (sleep !== undefined && typeof sleep !== "function") {
+    throw new TransactionSubmissionError(
+      "INVALID_TRACKER_OPTIONS",
+      "sleep must be a function",
+    );
+  }
+  return opts as TransactionSubmissionTrackerOptions;
+}
+
+function validateTransactionHash(hash: unknown): string {
+  if (typeof hash !== "string" || !/^[0-9a-fA-F]{64}$/.test(hash)) {
+    throw new TransactionSubmissionError(
+      "INVALID_TRANSACTION_HASH",
+      "transaction hash must be a 64-character hex string",
+    );
+  }
+  return hash;
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Tracks a transaction submission from `pending` to a final state
+ * (`confirmed` or `failed`) by polling `getStatus`.
+ *
+ * Behavior:
+ * - The signed envelope is submitted once via `submit`; submission errors
+ *   throw `TransactionSubmissionError` with code `SUBMISSION_FAILED`.
+ * - Polling continues until a final state is observed, the timeout elapses
+ *   (resolving with `status: "unknown"`), or the abort signal fires (throwing
+ *   `TRACKING_FAILED`).
+ * - The tracker never signs transactions or bypasses network validation; it
+ *   delegates both to the injected `submit`/`getStatus` callbacks.
+ */
+export async function trackTransactionSubmission(
+  signedXdr: string,
+  hash: string,
+  opts: TransactionSubmissionTrackerOptions,
+): Promise<TransactionSubmissionResult> {
+  const validatedOpts = validateTrackerOptions(opts);
+  const validatedHash = validateTransactionHash(hash);
+
+  if (typeof signedXdr !== "string" || signedXdr.length === 0) {
+    throw new TransactionSubmissionError(
+      "INVALID_TRACKER_OPTIONS",
+      "signedXdr must be a non-empty string",
+    );
+  }
+
+  const pollIntervalMs = validatedOpts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  const timeoutMs = validatedOpts.timeoutMs ?? DEFAULT_TRACKING_TIMEOUT_MS;
+  const now = validatedOpts.now ?? (() => Date.now());
+  const sleep = validatedOpts.sleep ?? defaultSleep;
+  const signal = validatedOpts.signal;
+
+  if (signal?.aborted) {
+    throw new TransactionSubmissionError(
+      "TRACKING_FAILED",
+      "transaction tracking aborted before submission",
+    );
+  }
+
+  try {
+    await validatedOpts.submit(signedXdr);
+  } catch (err) {
+    throw new TransactionSubmissionError(
+      "SUBMISSION_FAILED",
+      `Failed to submit transaction: ${err instanceof Error ? err.message : String(err)}`,
+      err,
+    );
+  }
+
+  const startedAt = now();
+  const deadline = startedAt + timeoutMs;
+
+  for (;;) {
+    if (signal?.aborted) {
+      throw new TransactionSubmissionError(
+        "TRACKING_FAILED",
+        "transaction tracking aborted",
+      );
+    }
+
+    let response: TransactionStatusResponse;
+    try {
+      response = await validatedOpts.getStatus(validatedHash);
+    } catch (err) {
+      throw new TransactionSubmissionError(
+        "TRACKING_FAILED",
+        `Failed to fetch transaction status: ${err instanceof Error ? err.message : String(err)}`,
+        err,
+      );
+    }
+
+    if (response === null || typeof response !== "object") {
+      throw new TransactionSubmissionError(
+        "TRACKING_FAILED",
+        "getStatus must resolve to a status object",
+      );
+    }
+
+    if (response.status === "confirmed") {
+      return {
+        status: "confirmed",
+        hash: validatedHash,
+        ledger: response.ledger,
+        resultCode: response.resultCode,
+      };
+    }
+
+    if (response.status === "failed") {
+      return {
+        status: "failed",
+        hash: validatedHash,
+        ledger: response.ledger,
+        resultCode: response.resultCode,
+        error: response.error,
+      };
+    }
+
+    if (response.status !== "pending") {
+      throw new TransactionSubmissionError(
+        "TRACKING_FAILED",
+        `getStatus returned unsupported status "${String(response.status)}"`,
+      );
+    }
+
+    const remaining = deadline - now();
+    if (remaining <= 0) {
+      return {
+        status: "unknown",
+        hash: validatedHash,
+        error: `Timed out after ${timeoutMs}ms waiting for transaction to reach a final state`,
+      };
+    }
+
+    await sleep(Math.min(pollIntervalMs, remaining));
+  }
+}
+
 export interface BuildTransactionOpts {
   sourceAccount: Account;
   operations: xdr.Operation[];

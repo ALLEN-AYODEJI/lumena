@@ -53,6 +53,34 @@ export interface StellarClientOpts {
   horizonUrl?: string;
 
   /**
+   * Ordered pool of Horizon endpoints used for health-aware failover. When
+   * provided, this takes precedence over {@link StellarClientOpts.horizonUrl}.
+   * Endpoints are tried in order, skipping those currently marked unhealthy
+   * until their cooldown elapses.
+   *
+   * @example
+   * ```ts
+   * new StellarClient({
+   *   horizonUrls: ["https://h1.example.com", "https://h2.example.com"],
+   * });
+   * ```
+   */
+  horizonUrls?: string[];
+
+  /**
+   * Tuning options for Horizon endpoint failover.
+   *
+   * @example
+   * ```ts
+   * new StellarClient({
+   *   horizonUrls: ["https://h1.example.com", "https://h2.example.com"],
+   *   horizonFailover: { failureThreshold: 3, cooldownMs: 30_000, timeoutMs: 5_000 },
+   * });
+   * ```
+   */
+  horizonFailover?: HorizonFailoverOptions;
+
+  /**
    * Overrides the Soroban RPC endpoint for the selected network.
    *
    * @example
@@ -138,6 +166,76 @@ export interface StellarSigner {
 }
 
 /**
+ * Tuning options for Horizon endpoint failover.
+ */
+export interface HorizonFailoverOptions {
+  /**
+   * Number of consecutive failures before an endpoint is marked unhealthy.
+   *
+   * @defaultValue `3`
+   */
+  failureThreshold?: number;
+  /**
+   * Time in milliseconds an unhealthy endpoint is skipped before it is
+   * eligible for selection again.
+   *
+   * @defaultValue `30000`
+   */
+  cooldownMs?: number;
+  /**
+   * Per-request timeout in milliseconds applied to each Horizon attempt.
+   *
+   * @defaultValue `30000`
+   */
+  timeoutMs?: number;
+}
+
+/**
+ * Health state of a single Horizon endpoint.
+ */
+export type HorizonEndpointHealth = "healthy" | "degraded" | "unhealthy";
+
+/**
+ * Snapshot of a Horizon endpoint's health state.
+ */
+export interface HorizonEndpointStatus {
+  /** The endpoint URL. */
+  url: string;
+  /** Current health classification. */
+  health: HorizonEndpointHealth;
+  /** Number of consecutive failures recorded. */
+  consecutiveFailures: number;
+  /** Timestamp (ms) of the last failure, if any. */
+  lastFailureAt?: number;
+  /** Timestamp (ms) after which an unhealthy endpoint may be retried. */
+  retryAfter?: number;
+}
+
+interface HorizonEndpointState {
+  url: string;
+  server: HorizonServer;
+  consecutiveFailures: number;
+  lastFailureAt?: number;
+  retryAfter?: number;
+}
+
+const DEFAULT_FAILURE_THRESHOLD = 3;
+const DEFAULT_COOLDOWN_MS = 30_000;
+const DEFAULT_TIMEOUT_MS = 30_000;
+
+function isFailoverError(err: unknown): boolean {
+  if (err instanceof NetworkError) return true;
+  if (err && typeof err === "object") {
+    const status = (err as { response?: { status?: number }; status?: number }).response?.status
+      ?? (err as { status?: number }).status;
+    if (typeof status === "number" && status >= 500) return true;
+    const name = (err as { name?: string }).name;
+    if (name === "TimeoutError" || name === "AbortError") return true;
+  }
+  return false;
+}
+
+/**
  * Client for interacting with a Stellar network over Horizon and Soroban RPC.
  *
  * @example
@@ -149,7 +247,7 @@ export interface StellarSigner {
 export class StellarClient {
   /** Resolved configuration for this client, including network passphrase. */
   readonly config: StellarConfig;
-  /** Underlying Horizon server instance. */
+  /** Underlying Horizon server instance (primary endpoint). */
   readonly horizon: HorizonServer;
   /** Underlying Soroban RPC server instance. */
   readonly rpc: RpcServer;
@@ -158,19 +256,44 @@ export class StellarClient {
   /** Resolved retry policy, or `undefined` when retries are disabled. */
   readonly retryOptions?: StellarRetryOptions;
 
+  private readonly horizonEndpoints: HorizonEndpointState[];
+  private readonly failureThreshold: number;
+  private readonly cooldownMs: number;
+  private readonly horizonTimeoutMs: number;
+
   constructor(opts: StellarClientOpts = {}) {
     const network = opts.network ?? "testnet";
     const defaults = resolveNetwork(network) ?? NETWORKS[network];
 
+    const requestedUrls = opts.horizonUrls && opts.horizonUrls.length > 0
+      ? opts.horizonUrls
+      : [opts.horizonUrl ?? defaults.horizonUrl];
+
+    const urls = Array.from(new Set(requestedUrls.filter((u) => typeof u === "string" && u.length > 0)));
+    if (urls.length === 0) {
+      throw new NetworkError("At least one Horizon endpoint URL must be provided");
+    }
+
     this.config = {
       ...defaults,
-      horizonUrl: opts.horizonUrl ?? defaults.horizonUrl,
+      horizonUrl: urls[0]!,
       rpcUrl: opts.rpcUrl ?? defaults.rpcUrl,
     };
 
-    this.horizon = new Horizon.Server(this.config.horizonUrl, {
-      allowHttp: this.config.network === "local" || this.config.horizonUrl.startsWith("http://"),
-    });
+    const failover = opts.horizonFailover ?? {};
+    this.failureThreshold = Math.max(1, failover.failureThreshold ?? DEFAULT_FAILURE_THRESHOLD);
+    this.cooldownMs = Math.max(0, failover.cooldownMs ?? DEFAULT_COOLDOWN_MS);
+    this.horizonTimeoutMs = Math.max(1, failover.timeoutMs ?? opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+
+    this.horizonEndpoints = urls.map((url) => ({
+      url,
+      server: new Horizon.Server(url, {
+        allowHttp: this.config.network === "local" || url.startsWith("http://"),
+      }),
+      consecutiveFailures: 0,
+    }));
+
+    this.horizon = this.horizonEndpoints[0]!.server;
     this.rpc = new sorobanRpc.Server(this.config.rpcUrl, { allowHttp: this.config.network === "local" });
 
     if (opts.sequenceCache) {
@@ -182,6 +305,115 @@ export class StellarClient {
     if (opts.retry !== false) {
       this.retryOptions = opts.retry ?? {};
     }
+  }
+
+  /**
+   * Returns a snapshot of the health state of all configured Horizon
+   * endpoints, in selection order.
+   */
+  getHorizonEndpointStatuses(): HorizonEndpointStatus[] {
+    const now = Date.now();
+    return this.horizonEndpoints.map((ep) => ({
+      url: ep.url,
+      health: this.classifyEndpoint(ep, now),
+      consecutiveFailures: ep.consecutiveFailures,
+      lastFailureAt: ep.lastFailureAt,
+      retryAfter: ep.retryAfter,
+    }));
+  }
+
+  private classifyEndpoint(ep: HorizonEndpointState, now: number): HorizonEndpointHealth {
+    if (ep.consecutiveFailures === 0) return "healthy";
+    if (ep.consecutiveFailures >= this.failureThreshold) {
+      return ep.retryAfter !== undefined && now >= ep.retryAfter ? "degraded" : "unhealthy";
+    }
+    return "degraded";
+  }
+
+  private selectEndpoints(): HorizonEndpointState[] {
+    const now = Date.now();
+    const eligible: HorizonEndpointState[] = [];
+    const recovering: HorizonEndpointState[] = [];
+
+    for (const ep of this.horizonEndpoints) {
+      const health = this.classifyEndpoint(ep, now);
+      if (health === "unhealthy") continue;
+      if (health === "degraded" && ep.consecutiveFailures >= this.failureThreshold) {
+        recovering.push(ep);
+      } else {
+        eligible.push(ep);
+      }
+    }
+
+    // Healthy endpoints first (in configured order), then recovering ones.
+    eligible.sort((a, b) => a.consecutiveFailures - b.consecutiveFailures);
+    return [...eligible, ...recovering];
+  }
+
+  private markSuccess(ep: HorizonEndpointState): void {
+    ep.consecutiveFailures = 0;
+    ep.lastFailureAt = undefined;
+    ep.retryAfter = undefined;
+  }
+
+  private markFailure(ep: HorizonEndpointState): void {
+    const now = Date.now();
+    ep.consecutiveFailures += 1;
+    ep.lastFailureAt = now;
+    if (ep.consecutiveFailures >= this.failureThreshold) {
+      ep.retryAfter = now + this.cooldownMs;
+    }
+  }
+
+  private async withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            const err = new Error(`Horizon request timed out after ${timeoutMs}ms`);
+            err.name = "TimeoutError";
+            reject(err);
+          }, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Executes an operation against the Horizon endpoint pool with health-aware
+   * selection and failover. Transport errors, timeouts, and 5xx responses
+   * trigger failover to the next eligible endpoint.
+   */
+  private async withHorizonFailover<T>(
+    operation: (server: HorizonServer) => Promise<T>,
+    description: string,
+  ): Promise<T> {
+    const candidates = this.selectEndpoints();
+    const attempts = candidates.length > 0 ? candidates : this.horizonEndpoints;
+
+    let lastError: unknown;
+    for (const ep of attempts) {
+      try {
+        const result = await this.withTimeout(operation(ep.server), this.horizonTimeoutMs);
+        this.markSuccess(ep);
+        return result;
+      } catch (err) {
+        if (!isFailoverError(err)) {
+          throw err;
+        }
+        this.markFailure(ep);
+        lastError = err;
+      }
+    }
+
+    throw new NetworkError(
+      `Failed to ${description} from all Horizon endpoints`,
+      { cause: lastError },
+    );
   }
 
   /**
@@ -212,12 +444,12 @@ export class StellarClient {
 
     let account: Awaited<ReturnType<HorizonServer["loadAccount"]>>;
     try {
-      account = await retryStellar(
-        () => this.horizon.loadAccount(accountId),
-        this.retryOptions,
-        signal,
+      account = await this.withHorizonFailover(
+        (server) => server.loadAccount(accountId),
+        `load account ${accountId}`,
       );
     } catch (err) {
+      if (err instanceof NetworkError) throw err;
       throw new NetworkError(
         `Failed to load account ${accountId} from Horizon`,
         { cause: err },

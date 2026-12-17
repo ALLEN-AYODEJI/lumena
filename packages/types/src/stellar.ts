@@ -124,93 +124,95 @@ export interface NetworkConfig {
 export interface StellarConfig extends NetworkConfig {}
 
 /**
- * Options controlling how a fee-bump bid is estimated from recent ledger
- * fee statistics.
+ * A single Horizon endpoint participating in failover selection.
  *
  * @remarks
- * All fields are optional; omitted fields fall back to the defaults
- * documented below. Values outside the documented bounds are rejected by
- * the estimator (it throws a `RangeError` rather than silently clamping).
+ * Endpoints are tried in the order they are configured. Each endpoint may
+ * carry an optional weight used by health-aware selection to prefer
+ * healthier endpoints when multiple are available.
  *
  * @example
  * ```ts
- * const options: FeeBumpBidOptions = {
- *   targetPercentile: 75,
- *   surgeMultiplier: 2,
- *   floorStroops: 100,
- *   maxFeeStroops: 10_000,
+ * const endpoint: HorizonEndpointConfig = {
+ *   url: "https://horizon-testnet.stellar.org",
+ *   weight: 1,
  * };
  * ```
  */
-export interface FeeBumpBidOptions {
+export interface HorizonEndpointConfig {
   /**
-   * The percentile of recent ledger fee statistics to target, in the
-   * inclusive range `0`–`100`. Defaults to `75`.
+   * The base URL of the Horizon endpoint.
    */
-  targetPercentile?: number;
+  url: string;
 
   /**
-   * Multiplier applied to the selected percentile fee when the network is
-   * in surge pricing. Must be `>= 1`. Defaults to `1`.
+   * Optional relative weight used for health-aware selection. Must be a
+   * positive finite number. Defaults to `1` when omitted.
    */
-  surgeMultiplier?: number;
-
-  /**
-   * Minimum bid, in stroops, regardless of observed fee statistics. Must be
-   * a non-negative integer. Defaults to `100`.
-   */
-  floorStroops?: number;
-
-  /**
-   * Optional hard cap on the resulting bid, in stroops. Must be a
-   * non-negative integer when provided. Defaults to no cap (`undefined`).
-   */
-  maxFeeStroops?: number;
+  weight?: number;
 }
 
 /**
- * The result of estimating a fee-bump bid from recent ledger fee statistics.
+ * Health state tracked for a single Horizon endpoint.
+ *
+ * @remarks
+ * - `"healthy"` — the endpoint responded successfully within the configured
+ *   timeout and is eligible for selection.
+ * - `"degraded"` — the endpoint recently failed but may still be tried as a
+ *   fallback.
+ * - `"unhealthy"` — the endpoint is considered unavailable and is skipped
+ *   until its cooldown period elapses.
+ */
+export type HorizonEndpointHealth = "healthy" | "degraded" | "unhealthy";
+
+/**
+ * Options controlling Horizon endpoint failover and health-aware selection.
+ *
+ * @remarks
+ * All fields are optional; omitted fields fall back to backwards-compatible
+ * defaults (single endpoint, no retries, conservative timeouts).
  *
  * @example
  * ```ts
- * const estimate: FeeBumpBidEstimate = {
- *   bidStroops: 250,
- *   appliedCapStroops: 10_000,
- *   isSurge: false,
- *   sourceStats: { ledgerCount: 5, percentileStroops: 250 },
+ * const options: HorizonFailoverOptions = {
+ *   endpoints: [
+ *     { url: "https://horizon-testnet.stellar.org" },
+ *     { url: "https://horizon-testnet-backup.stellar.org" },
+ *   ],
+ *   maxRetries: 2,
+ *   timeoutMs: 5000,
+ *   failureThreshold: 3,
+ *   cooldownMs: 30000,
  * };
  * ```
  */
-export interface FeeBumpBidEstimate {
+export interface HorizonFailoverOptions {
   /**
-   * The estimated bid, in stroops, after applying the floor and any cap.
+   * Ordered list of Horizon endpoints to use for failover. When omitted or
+   * empty, the single `horizonUrl` from the network configuration is used.
    */
-  bidStroops: number;
+  endpoints?: HorizonEndpointConfig[];
 
   /**
-   * The cap that was applied to the bid, in stroops, or `undefined` when no
-   * cap was configured.
+   * Maximum number of retry attempts across endpoints after the initial
+   * request fails. Defaults to `0`.
    */
-  appliedCapStroops?: number;
+  maxRetries?: number;
 
   /**
-   * Whether the estimate was derived under surge pricing.
+   * Per-request timeout in milliseconds. Defaults to `10000`.
    */
-  isSurge: boolean;
+  timeoutMs?: number;
 
   /**
-   * Summary of the ledger fee statistics used to derive the bid.
+   * Number of consecutive failures after which an endpoint is marked
+   * `"unhealthy"`. Defaults to `3`.
    */
-  sourceStats: {
-    /**
-     * The number of recent ledgers inspected.
-     */
-    ledgerCount: number;
+  failureThreshold?: number;
 
-    /**
-     * The fee, in stroops, at the configured target percentile before the
-     * surge multiplier, floor, and cap were applied.
-     */
-    percentileStroops: number;
-  };
+  /**
+   * Duration in milliseconds an `"unhealthy"` endpoint is skipped before it
+   * becomes eligible again. Defaults to `30000`.
+   */
+  cooldownMs?: number;
 }

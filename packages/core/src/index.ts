@@ -13,6 +13,11 @@ export { formatAmount, formatAssetCode } from "./format-amount.js";
 export { StellarClient } from "./stellar/client.js";
 export { createSponsoredAccount } from "./stellar/account.js";
 export {
+  compareAccountSponsorship,
+  inspectAccountSponsorship,
+  type AccountSponsorship,
+} from "./stellar/sponsorship.js";
+export {
   setupMultisig,
   setupSessionKey,
   revokeSessionKey,
@@ -46,14 +51,17 @@ export {
   formatAsset,
   isNativeAsset,
   parseAsset,
+  parseIssuedAssetIdentifier,
 } from "./stellar/asset-utils.js";
 export {
   changeTrust,
+  ensurePaymentTrustline,
   claimClaimableBalance,
   createClaimableBalance,
   mergeAccount,
   type ClaimClaimableBalanceOpts,
   type CreateClaimableBalanceOpts,
+  type EnsureTrustlineResult,
   type MergeAccountOpts,
   type TrustlineOpts,
 } from "./stellar/account-helpers.js";
@@ -238,6 +246,22 @@ export {
   type OperationDescription,
   type OperationDirection,
 } from "./stellar/operation-history.js";
+export {
+  HorizonFailoverClient,
+  type HorizonFailoverOptions,
+  type HorizonEndpoint,
+  type EndpointHealth,
+} from "./stellar/horizon-failover.js";
+export {
+  StellarRpcClient,
+  type StellarRpcClientOptions,
+} from "./stellar/rpc-client.js";
+export {
+  TransactionSubmissionTracker,
+  type TransactionSubmissionStatus,
+  type TransactionSubmissionState,
+  type TrackSubmissionOpts,
+} from "./stellar/submission-tracker.js";
 export {
   LumenError,
   PolicyDeniedError,

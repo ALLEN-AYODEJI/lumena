@@ -7,6 +7,10 @@ import {
   type UrFrame,
 } from "../stellar/airgap.js";
 import { SequenceNumberCache } from "../stellar/sequence-number-cache.js";
+import {
+  trackTransactionSubmission,
+  type SubmissionStatus,
+} from "../stellar/transaction-tracker.js";
 
 describe("buildTransaction", () => {
   it("builds a transaction from an account with a sequence number", () => {
@@ -173,5 +177,115 @@ describe("air-gap UR pipeline", () => {
     const missing = frames.filter((_, index) => index !== 3);
 
     expect(() => decodeUrFrames(missing)).toThrow(/incomplete|missing/i);
+  });
+});
+
+describe("trackTransactionSubmission", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const hash = "a".repeat(64);
+
+  it("transitions from pending to final success", async () => {
+    const statuses: SubmissionStatus[] = [];
+    const poll = vi
+      .fn<[], Promise<SubmissionStatus>>()
+      .mockResolvedValueOnce("pending")
+      .mockResolvedValueOnce("pending")
+      .mockResolvedValueOnce("success");
+
+    const result = await trackTransactionSubmission({
+      hash,
+      poll,
+      pollIntervalMs: 10,
+      timeoutMs: 1000,
+      onStatusChange: (status) => statuses.push(status),
+    });
+
+    expect(result.status).toBe("success");
+    expect(result.attempts).toBe(3);
+    expect(statuses).toEqual(["pending", "pending", "success"]);
+  });
+
+  it("reports a failed transaction as final", async () => {
+    const poll = vi
+      .fn<[], Promise<SubmissionStatus>>()
+      .mockResolvedValueOnce("pending")
+      .mockResolvedValueOnce("failed");
+
+    const result = await trackTransactionSubmission({
+      hash,
+      poll,
+      pollIntervalMs: 10,
+      timeoutMs: 1000,
+    });
+
+    expect(result.status).toBe("failed");
+    expect(result.attempts).toBe(2);
+  });
+
+  it("times out when the transaction never reaches a final state", async () => {
+    vi.useFakeTimers();
+    const poll = vi.fn<[], Promise<SubmissionStatus>>().mockResolvedValue("pending");
+
+    const promise = trackTransactionSubmission({
+      hash,
+      poll,
+      pollIntervalMs: 100,
+      timeoutMs: 250,
+    });
+
+    await vi.advanceTimersByTimeAsync(1000);
+
+    await expect(promise).rejects.toThrow(/timed out/i);
+  });
+
+  it("rejects invalid input", async () => {
+    const poll = vi.fn<[], Promise<SubmissionStatus>>().mockResolvedValue("success");
+
+    await expect(
+      trackTransactionSubmission({ hash: "", poll }),
+    ).rejects.toThrow(/hash/i);
+
+    await expect(
+      trackTransactionSubmission({ hash, poll, pollIntervalMs: 0 }),
+    ).rejects.toThrow(/pollIntervalMs/i);
+
+    await expect(
+      trackTransactionSubmission({ hash, poll, timeoutMs: -1 }),
+    ).rejects.toThrow(/timeoutMs/i);
+  });
+
+  it("propagates poll failures", async () => {
+    const poll = vi
+      .fn<[], Promise<SubmissionStatus>>()
+      .mockRejectedValue(new Error("network down"));
+
+    await expect(
+      trackTransactionSubmission({
+        hash,
+        poll,
+        pollIntervalMs: 10,
+        timeoutMs: 1000,
+      }),
+    ).rejects.toThrow(/network down/);
+  });
+
+  it("stops polling when aborted", async () => {
+    const controller = new AbortController();
+    const poll = vi.fn<[], Promise<SubmissionStatus>>().mockResolvedValue("pending");
+
+    const promise = trackTransactionSubmission({
+      hash,
+      poll,
+      pollIntervalMs: 10,
+      timeoutMs: 1000,
+      signal: controller.signal,
+    });
+
+    controller.abort();
+
+    await expect(promise).rejects.toThrow(/abort/i);
   });
 });

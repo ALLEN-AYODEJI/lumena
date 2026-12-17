@@ -199,6 +199,48 @@ export const WalletListQuerySchema = z.object({
 export type WalletListQuery = z.infer<typeof WalletListQuerySchema>;
 
 /**
+ * Schema for GET /reports/sponsor-reserve-exposure — optional wallet filter
+ * and result limit.
+ *
+ * - `wallets`: optional comma-separated list (or repeated query param) of
+ *   Stellar public keys to scope the report to. Each entry must be a valid
+ *   Ed25519 public key; empty entries are rejected.
+ * - `limit`: optional positive integer bounding the number of wallets
+ *   returned. Defaults to 100 and may not exceed 1000.
+ */
+export const SPONSOR_RESERVE_EXPOSURE_DEFAULT_LIMIT = 100;
+export const SPONSOR_RESERVE_EXPOSURE_MAX_LIMIT = 1000;
+
+export const SponsorReserveExposureQuerySchema = z.object({
+  wallets: z
+    .union([
+      z.string().min(1, "wallets must not be empty"),
+      z.array(z.string().min(1, "wallet must not be empty")).min(1, "wallets must not be empty"),
+    ])
+    .transform((val) => (Array.isArray(val) ? val : val.split(",")))
+    .transform((entries) => entries.map((entry) => entry.trim()))
+    .refine((entries) => entries.every((entry) => entry.length > 0), {
+      message: "wallets must not contain empty entries",
+    })
+    .refine((entries) => entries.every((entry) => StrKey.isValidEd25519PublicKey(entry)), {
+      message: "wallets must contain valid Stellar public keys",
+    })
+    .optional(),
+  limit: z
+    .union([z.string(), z.number()])
+    .transform((val) => (typeof val === "string" ? Number(val) : val))
+    .refine((val) => Number.isInteger(val) && val > 0, {
+      message: "limit must be a positive integer",
+    })
+    .refine((val) => val <= SPONSOR_RESERVE_EXPOSURE_MAX_LIMIT, {
+      message: `limit must be at most ${SPONSOR_RESERVE_EXPOSURE_MAX_LIMIT}`,
+    })
+    .optional(),
+});
+
+export type SponsorReserveExposureQuery = z.infer<typeof SponsorReserveExposureQuerySchema>;
+
+/**
  * Schema for GET /auth/challenge?account=<publicKey> — SEP-10 challenge request.
  */
 export const Sep10ChallengeQuerySchema = z.object({

@@ -60,6 +60,7 @@ import {
   WebhookPatchSchema,
   WalletPatchSchema,
   WalletCloseSchema,
+  SponsorReserveExposureQuerySchema,
 } from "./validation.js";
 import swaggerUi from "swagger-ui-express";
 import { openApiSpec } from "./openapi.js";
@@ -929,6 +930,45 @@ return 1
       }
 
       res.json(await sponsorReserveService.getReport(addresses));
+    }),
+  );
+
+  // #661 — Sponsor reserve exposure report by wallet. Aggregates the reserves
+  // locked by each wallet's sponsored subentries so operators can see how much
+  // of the sponsor's balance is committed per wallet.
+  app.get(
+    "/sponsor/reserves/exposure",
+    rbac.requirePermission("wallets:read"),
+    wrapHandler(async (req: Request, res: Response) => {
+      const parsed = SponsorReserveExposureQuerySchema.safeParse(req.query);
+      if (!parsed.success) {
+        throw new ValidationError("Validation failed", parsed.error.flatten().fieldErrors);
+      }
+
+      const { wallets } = parsed.data;
+      let addresses: string[];
+      if (wallets !== undefined) {
+        addresses = wallets;
+      } else if (opts.walletRegistry) {
+        addresses = await opts.walletRegistry.list();
+      } else {
+        addresses = [];
+      }
+
+      const invalid = addresses.find((address) => !StrKey.isValidEd25519PublicKey(address));
+      if (invalid !== undefined) {
+        throw new ValidationError(`wallet must be a valid Stellar public key: ${invalid}`);
+      }
+
+      try {
+        res.json(await sponsorReserveService.getExposureReport(addresses));
+      } catch (error) {
+        if (error instanceof ValidationError) {
+          throw error;
+        }
+        logger.error({ error }, "Failed to build sponsor reserve exposure report");
+        res.status(502).json({ error: "Failed to fetch sponsor reserve exposure from upstream" });
+      }
     }),
   );
 

@@ -11,12 +11,69 @@ export type StellarNetwork = "testnet" | "public" | "futurenet" | "local";
 export interface NetworkConfig {
   /** Canonical network identifier. */
   network: StellarNetwork;
-  /** Horizon endpoint for the network. */
+  /** Primary Horizon endpoint for the network. */
   horizonUrl: string;
+  /**
+   * Optional ordered pool of Horizon endpoints used for failover.
+   * When omitted, the pool defaults to `[horizonUrl]`.
+   */
+  horizonUrls?: readonly string[];
   /** Soroban RPC endpoint for the network. */
   rpcUrl: string;
   /** Network passphrase used to sign transactions. */
   networkPassphrase: string;
+  /**
+   * Optional Stellar RPC client settings applied when talking to `rpcUrl`.
+   * Defaults are applied by the RPC client when omitted.
+   */
+  rpc?: StellarRpcClientConfig;
+}
+
+/**
+ * Settings for the Stellar RPC client.
+ */
+export interface StellarRpcClientConfig {
+  /** Per-request timeout in milliseconds. */
+  timeoutMs?: number;
+  /** Maximum number of retry attempts for transient failures. */
+  maxRetries?: number;
+  /** Base delay in milliseconds between retries. */
+  retryDelayMs?: number;
+  /** Additional headers sent with every RPC request. */
+  headers?: Record<string, string>;
+}
+
+/**
+ * Resolve the ordered Horizon endpoint pool for a network config.
+ *
+ * Falls back to `[horizonUrl]` when no explicit pool is configured, and
+ * de-duplicates endpoints while preserving order.
+ *
+ * @param config The network configuration to inspect.
+ * @returns A non-empty list of Horizon endpoint URLs.
+ */
+export function resolveHorizonEndpoints(config: NetworkConfig): string[] {
+  const candidates = config.horizonUrls && config.horizonUrls.length > 0
+    ? config.horizonUrls
+    : [config.horizonUrl];
+
+  const seen = new Set<string>();
+  const endpoints: string[] = [];
+
+  for (const candidate of candidates) {
+    const trimmed = candidate.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) {
+      continue;
+    }
+    seen.add(trimmed);
+    endpoints.push(trimmed);
+  }
+
+  if (endpoints.length === 0) {
+    throw new Error(`No valid Horizon endpoints configured for network: ${config.network}`);
+  }
+
+  return endpoints;
 }
 
 /**
