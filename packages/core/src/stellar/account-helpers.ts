@@ -24,6 +24,59 @@ export async function changeTrust(opts: TrustlineOpts): Promise<{ hash: string }
   return { hash: result.hash };
 }
 
+export type EnsureTrustlineResult =
+  | { status: "not-required" }
+  | { status: "existing"; authorized: boolean }
+  | { status: "created"; authorized: boolean; hash: string };
+
+/**
+ * Set up the signer's own trustline before receiving a payment. Existing
+ * lines are never changed. An unauthorized line still needs issuer approval.
+ * Throws on invalid limits or network/transaction failure. No payment is submitted.
+ */
+export async function ensurePaymentTrustline(opts: TrustlineOpts): Promise<EnsureTrustlineResult> {
+  const { client, sourceKeypair, asset, limit } = opts;
+  const address = sourceKeypair.publicKey();
+  if (asset.isNative() || asset.getIssuer() === address) return { status: "not-required" };
+
+  if (limit !== undefined) {
+    if (limit.trim() !== limit || !/^\d{1,12}(?:\.\d{1,7})?$/.test(limit)) {
+      throw new Error("Trustline limit must be a positive Stellar amount");
+    }
+    const [whole = "", fraction = ""] = limit.split(".");
+    const stroops = BigInt(whole + fraction.padEnd(7, "0"));
+    if (stroops === 0n || stroops > 9223372036854775807n) {
+      throw new Error("Trustline limit is outside the positive Stellar amount range");
+    }
+  }
+
+  const findLine = (account: Awaited<ReturnType<typeof client.horizon.loadAccount>>) =>
+    account.balances.find((balance) =>
+      "asset_code" in balance && "asset_issuer" in balance
+      && balance.asset_code === asset.getCode() && balance.asset_issuer === asset.getIssuer(),
+    );
+  const account = await client.horizon.loadAccount(address);
+  const existing = findLine(account);
+  if (existing) {
+    return { status: "existing", authorized: "is_authorized" in existing && existing.is_authorized === true };
+  }
+
+  const tx = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: client.networkPassphrase,
+  }).addOperation(Operation.changeTrust({ asset, limit })).setTimeout(180).build();
+  tx.sign(sourceKeypair);
+  const result = await client.horizon.submitTransaction(tx);
+  if (!result.successful) throw new Error("Trustline setup transaction failed");
+  const created = findLine(await client.horizon.loadAccount(address));
+  if (!created) throw new Error("Submitted trustline is not visible in Horizon");
+  return {
+    status: "created",
+    authorized: "is_authorized" in created && created.is_authorized === true,
+    hash: result.hash,
+  };
+}
+
 export interface CreateClaimableBalanceOpts {
   client: StellarClient;
   sourceKeypair: Keypair;
