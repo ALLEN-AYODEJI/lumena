@@ -16,6 +16,7 @@ import {
   buildNetworkRegistry,
   parseNetworkRegistryConfig,
 } from "./networkRegistry.js";
+import { validateStartupNetworkPassphrase } from "./networkPassphrase.js";
 
 // Parse and validate configuration before anything else starts. Invalid or
 // unsafe combinations (e.g. CORS_ORIGINS="*" together with credentials/API
@@ -86,6 +87,22 @@ const { cosigner, feePayer } = await buildSigners();
 // Configure per-tenant mappings via NETWORK_REGISTRY (JSON) or
 // NETWORK_REGISTRY_FILE (path to a JSON file). See docs/multi-network.md.
 const defaultNetwork = (process.env.STELLAR_NETWORK as any) ?? "testnet";
+
+// Validate the configured Stellar network passphrase before the server starts
+// accepting traffic. An unknown network or a passphrase that does not match the
+// expected value for the selected network is a fatal misconfiguration: signing
+// and transaction submission would silently target the wrong network.
+const passphraseValidation = validateStartupNetworkPassphrase({
+  network: defaultNetwork,
+  passphrase: process.env.STELLAR_NETWORK_PASSPHRASE,
+});
+if (!passphraseValidation.ok) {
+  logger.error(
+    `Invalid Stellar network passphrase configuration: ${passphraseValidation.error}`,
+  );
+  process.exit(1);
+}
+
 const networkRegistryConfig = parseNetworkRegistryConfig(process.env);
 const networkRegistry = buildNetworkRegistry({
   defaultNetwork,

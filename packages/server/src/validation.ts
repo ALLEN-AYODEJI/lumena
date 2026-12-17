@@ -1,4 +1,4 @@
-import { StrKey } from "@stellar/stellar-sdk";
+import { Networks, StrKey } from "@stellar/stellar-sdk";
 import { z } from "zod";
 
 export const CosignRequestSchema = z.object({
@@ -292,6 +292,25 @@ export interface RateLimitConfig {
 export type TrustProxyConfig = false | number | string[];
 
 /**
+ * Known Stellar network identifiers accepted via `STELLAR_NETWORK`.
+ * The identifier is mapped to the canonical network passphrase used when
+ * signing and verifying Stellar transactions.
+ */
+export const STELLAR_NETWORKS = {
+  testnet: Networks.TESTNET,
+  mainnet: Networks.PUBLIC,
+  futurenet: Networks.FUTURENET,
+} as const;
+
+export type StellarNetwork = keyof typeof STELLAR_NETWORKS;
+
+/**
+ * Default Stellar network when `STELLAR_NETWORK` is unset. Kept as testnet
+ * for backwards compatibility with existing deployments.
+ */
+export const DEFAULT_STELLAR_NETWORK: StellarNetwork = "testnet";
+
+/**
  * Fully resolved server configuration.
  */
 export interface ServerConfig {
@@ -301,6 +320,15 @@ export interface ServerConfig {
   trustProxy: TrustProxyConfig;
   apiKey?: string;
   credentialsEnabled: boolean;
+  /**
+   * Resolved Stellar network identifier (defaults to `testnet`).
+   */
+  stellarNetwork: StellarNetwork;
+  /**
+   * Canonical network passphrase for `stellarNetwork`. Always derived from
+   * the resolved network so signing/verification cannot drift from config.
+   */
+  stellarNetworkPassphrase: string;
 }
 
 /**
@@ -483,6 +511,66 @@ export function parseTrustProxy(raw: string | undefined): ConfigResult<TrustProx
   return { ok: true, value: entries };
 }
 
+/**
+ * Parse `STELLAR_NETWORK` into a known network identifier.
+ *
+ *   unset / ""  → "testnet" (backwards-compatible default)
+ *   "testnet" | "mainnet" | "futurenet" (case-insensitive) → that network
+ *   anything else → error (unknown network identifier)
+ */
+export function parseStellarNetwork(raw: string | undefined): ConfigResult<StellarNetwork> {
+  if (raw === undefined || raw.trim() === "") {
+    return { ok: true, value: DEFAULT_STELLAR_NETWORK };
+  }
+  const value = raw.trim().toLowerCase();
+  if (!Object.prototype.hasOwnProperty.call(STELLAR_NETWORKS, value)) {
+    return {
+      ok: false,
+      error: `unknown Stellar network "${raw}" (expected one of: ${Object.keys(STELLAR_NETWORKS).join(", ")})`,
+    };
+  }
+  return { ok: true, value: value as StellarNetwork };
+}
+
+/**
+ * Validate the Stellar network configuration.
+ *
+ * Failure semantics (all throw so the process fails fast at startup):
+ *   - `STELLAR_NETWORK` is set to an unknown identifier.
+ *   - `STELLAR_NETWORK_PASSPHRASE` is set but does not match the canonical
+ *     passphrase of the resolved network (e.g. a mainnet passphrase paired
+ *     with `STELLAR_NETWORK=testnet`).
+ *
+ * When `STELLAR_NETWORK_PASSPHRASE` is unset, the canonical passphrase of the
+ * resolved network is used. When `STELLAR_NETWORK` is unset, it defaults to
+ * `testnet`.
+ *
+ * Returns the resolved network and passphrase so callers (e.g. `main.ts`) can
+ * use them directly before creating the server.
+ */
+export function validateStellarNetworkConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): { network: StellarNetwork; passphrase: string } {
+  const network = parseStellarNetwork(env.STELLAR_NETWORK);
+  if (!network.ok) {
+    throw new Error(`STELLAR_NETWORK: ${network.error}`);
+  }
+
+  const expectedPassphrase = STELLAR_NETWORKS[network.value];
+  const configuredPassphrase = env.STELLAR_NETWORK_PASSPHRASE;
+
+  if (configuredPassphrase !== undefined && configuredPassphrase.trim() !== "") {
+    if (configuredPassphrase !== expectedPassphrase) {
+      throw new Error(
+        `STELLAR_NETWORK_PASSPHRASE does not match STELLAR_NETWORK="${network.value}": ` +
+          `expected "${expectedPassphrase}", got "${configuredPassphrase}"`,
+      );
+    }
+  }
+
+  return { network: network.value, passphrase: expectedPassphrase };
+}
+
 function parseRateLimits(env: NodeJS.ProcessEnv): ConfigResult<RateLimitConfig> {
   const windowMs = parsePositiveInt(env.RATE_LIMIT_WINDOW_MS, DEFAULT_RATE_LIMIT.windowMs);
   if (!windowMs.ok) {
@@ -520,6 +608,17 @@ export function validateConfig(cfg: ServerConfig): void {
   if (!Number.isInteger(cfg.rateLimits.max) || cfg.rateLimits.max <= 0) {
     throw new Error("rateLimits.max must be a positive integer");
   }
+
+  if (!Object.prototype.hasOwnProperty.call(STELLAR_NETWORKS, cfg.stellarNetwork)) {
+    throw new Error(`STELLAR_NETWORK: unknown Stellar network "${cfg.stellarNetwork}"`);
+  }
+  const expectedPassphrase = STELLAR_NETWORKS[cfg.stellarNetwork];
+  if (cfg.stellarNetworkPassphrase !== expectedPassphrase) {
+    throw new Error(
+      `STELLAR_NETWORK_PASSPHRASE does not match STELLAR_NETWORK="${cfg.stellarNetwork}": ` +
+        `expected "${expectedPassphrase}", got "${cfg.stellarNetworkPassphrase}"`,
+    );
+  }
 }
 
 /**
@@ -550,6 +649,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     throw new Error(`TRUST_PROXY: ${trustProxy.error}`);
   }
 
+  const stellar = validateStellarNetworkConfig(env);
+
   const cfg: ServerConfig = {
     corsOrigins: corsOrigins.value,
     logLevel: logLevel.value,
@@ -557,6 +658,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     trustProxy: trustProxy.value,
     apiKey,
     credentialsEnabled,
+    stellarNetwork: stellar.network,
+    stellarNetworkPassphrase: stellar.passphrase,
   };
 
   validateConfig(cfg);

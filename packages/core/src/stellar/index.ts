@@ -297,6 +297,31 @@ export {
   type AirgapOptions,
 } from './airgap.js';
 
+export {
+  validateNetworkPassphrase,
+  isKnownNetworkPassphrase,
+  getNetworkByPassphrase,
+} from '../networks.js';
+
+export {
+  retryStellar,
+  isTransientStellarError,
+} from '../utils/retry.js';
+
+export {
+  estimateFeeBumpBid,
+  type EstimateFeeBumpBidOptions,
+  type FeeBumpBidEstimate,
+} from './fees.js';
+
+export {
+  refreshAccountSequence,
+  submitWithSequenceRecovery,
+  type RefreshAccountSequenceOptions,
+  type SubmitWithSequenceRecoveryOptions,
+  type SequenceRecoveryResult,
+} from './account.js';
+
 /**
  * Result of creating a sponsored Stellar account.
  *

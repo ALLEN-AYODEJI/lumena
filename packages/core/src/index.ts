@@ -4,7 +4,10 @@ export {
   FUTURENET,
   LOCAL,
   resolveNetwork,
+  validateNetworkPassphrase,
+  assertNetworkPassphrase,
   type NetworkConfig,
+  type NetworkPassphraseValidationResult,
 } from "./networks.js";
 export { formatAmount, formatAssetCode } from "./format-amount.js";
 export { StellarClient } from "./stellar/client.js";
@@ -164,12 +167,31 @@ export {
 export {
   FeeEstimator,
   buildDynamicFeeBump,
+  estimateFeeBumpBid,
   type FeePercentiles,
   type HorizonFeeStats,
   type FeeEstimatorOptions,
   type FeeEstimate,
   type DynamicFeeBumpOpts,
+  type FeeBumpBidEstimate,
+  type FeeBumpBidEstimateOpts,
 } from "./stellar/fees.js";
+export {
+  withBackoff,
+  isTransientStellarError,
+  DEFAULT_BACKOFF_OPTIONS,
+  type BackoffOptions,
+  type BackoffResult,
+} from "./stellar/retry.js";
+export {
+  refreshAccountSequence,
+  recoverStaleSequence,
+  isStaleSequenceError,
+  type SequenceRefreshOpts,
+  type SequenceRefreshResult,
+  type StaleSequenceRecoveryOpts,
+  type StaleSequenceRecoveryResult,
+} from "./stellar/sequence.js";
 export {
   extractCustomSection,
   parseContractMeta,
