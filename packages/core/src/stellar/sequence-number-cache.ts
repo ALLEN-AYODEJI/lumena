@@ -77,6 +77,16 @@ export class SequenceNumberCache {
   }
 
   /**
+   * Overwrites the cached sequence number for an account with a freshly loaded
+   * value from Horizon and resets the TTL. This is the refresh half of the
+   * stale-sequence recovery flow: after `invalidateOnBadSeq` drops a stale
+   * entry, callers reload the account and call `refresh` to repopulate it.
+   */
+  refresh(accountId: string, sequence: string): void {
+    this.set(accountId, sequence);
+  }
+
+  /**
    * Increments the cached sequence number for an account by one, as happens
    * after a transaction is submitted. Returns the new sequence number, or
    * `null` when there is no live entry to increment.
@@ -104,6 +114,12 @@ export class SequenceNumberCache {
    * Invalidates the cached entry for an account when a submission result code
    * indicates a stale sequence number (`tx_bad_seq`). Returns `true` when the
    * entry was invalidated.
+   *
+   * Stale-sequence recovery is a two-step flow: this method drops the stale
+   * entry (emitting `onInvalidate` when an entry existed), then the caller
+   * reloads the sequence number from Horizon and calls `refresh` to repopulate
+   * the cache with a fresh TTL. Returns `false` for any other result code so
+   * unrelated failures leave the cache untouched.
    */
   invalidateOnBadSeq(accountId: string, resultCode: string): boolean {
     if (resultCode !== 'tx_bad_seq') return false;

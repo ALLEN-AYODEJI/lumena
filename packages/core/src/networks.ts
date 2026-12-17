@@ -102,3 +102,83 @@ export function resolveNetwork(input: StellarNetwork | string | NetworkConfig): 
 
   throw new Error(`Unknown network: ${input}`);
 }
+
+/**
+ * Look up a known network configuration by its passphrase.
+ *
+ * @param passphrase A Stellar network passphrase.
+ * @returns The matching {@link NetworkConfig}, or `undefined` when the
+ *   passphrase is not a known network passphrase.
+ */
+export function getNetworkByPassphrase(passphrase: string): NetworkConfig | undefined {
+  if (typeof passphrase !== "string") {
+    return undefined;
+  }
+
+  const trimmed = passphrase.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+
+  for (const config of Object.values(NETWORKS)) {
+    if (config.networkPassphrase === trimmed) {
+      return config;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Check whether a passphrase matches a known Stellar network definition.
+ *
+ * @param passphrase A Stellar network passphrase.
+ * @returns `true` if the trimmed passphrase matches a known network,
+ *   `false` otherwise (including empty or non-string input).
+ */
+export function isKnownNetworkPassphrase(passphrase: string): boolean {
+  return getNetworkByPassphrase(passphrase) !== undefined;
+}
+
+/**
+ * Validate a Stellar network passphrase, typically at server startup.
+ *
+ * The input is trimmed before comparison. When `network` is provided, the
+ * passphrase must match that specific network's definition; otherwise it must
+ * match any known network definition.
+ *
+ * @param passphrase The network passphrase to validate.
+ * @param network Optional expected network identifier.
+ * @throws {Error} If `passphrase` is not a string, is empty after trimming,
+ *   is not a known network passphrase, or does not match the expected
+ *   `network` when one is provided.
+ */
+export function validateNetworkPassphrase(passphrase: string, network?: StellarNetwork): void {
+  if (typeof passphrase !== "string") {
+    throw new Error(
+      `Invalid network passphrase: expected a non-empty string, received ${typeof passphrase}`,
+    );
+  }
+
+  const trimmed = passphrase.trim();
+  if (trimmed.length === 0) {
+    throw new Error("Invalid network passphrase: value must not be empty");
+  }
+
+  const matched = getNetworkByPassphrase(trimmed);
+  if (!matched) {
+    throw new Error(`Invalid network passphrase: "${trimmed}" does not match any known network`);
+  }
+
+  if (network !== undefined) {
+    const expected = NETWORKS[network];
+    if (!expected) {
+      throw new Error(`Unknown network: ${String(network)}`);
+    }
+    if (matched.networkPassphrase !== expected.networkPassphrase) {
+      throw new Error(
+        `Invalid network passphrase: expected passphrase for "${network}", received passphrase for "${matched.network}"`,
+      );
+    }
+  }
+}

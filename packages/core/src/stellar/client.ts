@@ -4,6 +4,7 @@ import { FUTURENET, LOCAL, PUBLIC, TESTNET, resolveNetwork } from "../networks.j
 import { SequenceNumberCache } from "./sequence-number-cache";
 import { crypto } from "../crypto";
 import { NetworkError } from "../errors.js";
+import { retryStellar, type StellarRetryOptions } from "./retry.js";
 
 type HorizonServer = InstanceType<typeof Horizon.Server>;
 type RpcServer = InstanceType<typeof sorobanRpc.Server>;
@@ -105,6 +106,25 @@ export interface StellarClientOpts {
    * ```
    */
   signer?: StellarSigner;
+
+  /**
+   * Bounded exponential backoff configuration applied to transient Stellar
+   * network calls (e.g. Horizon account loading). When omitted, a
+   * backwards-compatible default policy is used (a small number of attempts
+   * with capped exponential delay). Pass `false` to disable retries entirely.
+   *
+   * Only transient failures (network errors, timeouts, 429/5xx responses) are
+   * retried; non-retryable errors such as 4xx validation failures propagate
+   * immediately. If an `AbortSignal` is supplied it is respected between
+   * attempts and the abort error is rethrown.
+   *
+   * @example
+   * ```ts
+   * new StellarClient({ retry: { maxAttempts: 5, baseDelayMs: 100 } });
+   * new StellarClient({ retry: false });
+   * ```
+   */
+  retry?: StellarRetryOptions | false;
 }
 
 /**
@@ -135,6 +155,8 @@ export class StellarClient {
   readonly rpc: RpcServer;
   /** Sequence number cache, present only when enabled via options. */
   readonly sequenceCache?: SequenceNumberCache;
+  /** Resolved retry policy, or `undefined` when retries are disabled. */
+  readonly retryOptions?: StellarRetryOptions;
 
   constructor(opts: StellarClientOpts = {}) {
     const network = opts.network ?? "testnet";
@@ -156,6 +178,10 @@ export class StellarClient {
         typeof opts.sequenceCache === "object" ? opts.sequenceCache : {},
       );
     }
+
+    if (opts.retry !== false) {
+      this.retryOptions = opts.retry ?? {};
+    }
   }
 
   /**
@@ -175,14 +201,22 @@ export class StellarClient {
   /**
    * Loads an account's current sequence number, using the sequence cache when
    * it is enabled and populated. Falls back to Horizon on a cache miss.
+   *
+   * Transient Horizon failures are retried according to the configured
+   * {@link StellarClientOpts.retry} policy. Non-retryable errors (e.g. 404 for
+   * a missing account) propagate immediately as a {@link NetworkError}.
    */
-  async loadSequenceNumber(accountId: string): Promise<string> {
+  async loadSequenceNumber(accountId: string, signal?: AbortSignal): Promise<string> {
     const cached = this.sequenceCache?.get(accountId);
     if (cached !== null && cached !== undefined) return cached;
 
     let account: Awaited<ReturnType<HorizonServer["loadAccount"]>>;
     try {
-      account = await this.horizon.loadAccount(accountId);
+      account = await retryStellar(
+        () => this.horizon.loadAccount(accountId),
+        this.retryOptions,
+        signal,
+      );
     } catch (err) {
       throw new NetworkError(
         `Failed to load account ${accountId} from Horizon`,

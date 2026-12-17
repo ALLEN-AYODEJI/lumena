@@ -143,3 +143,79 @@ export async function mergeAccount(opts: MergeAccountOpts): Promise<{ hash: stri
   const result = await client.horizon.submitTransaction(tx);
   return { hash: result.hash };
 }
+
+export interface SequenceRefreshResult {
+  publicKey: string;
+  sequence: string;
+}
+
+/**
+ * Refresh the current sequence number for an account from Horizon.
+ */
+export async function refreshAccountSequence(opts: {
+  client: StellarClient;
+  publicKey: string;
+}): Promise<SequenceRefreshResult> {
+  const { client, publicKey } = opts;
+  if (!publicKey || typeof publicKey !== "string") {
+    throw new Error("refreshAccountSequence: publicKey is required");
+  }
+  const account = await client.horizon.loadAccount(publicKey);
+  return { publicKey, sequence: account.sequenceNumber() };
+}
+
+export interface StaleSequenceRecoveryOpts {
+  client: StellarClient;
+  sourceKeypair: Keypair;
+  /** Builds a transaction from the given account sequence. */
+  buildTx: (sequence: string) => Promise<import("@stellar/stellar-sdk").Transaction> | import("@stellar/stellar-sdk").Transaction;
+  /** Maximum number of recovery attempts after a tx_bad_seq failure. Defaults to 2. */
+  maxRetries?: number;
+}
+
+export interface StaleSequenceRecoveryResult {
+  hash: string;
+  attempts: number;
+  sequence: string;
+}
+
+function isBadSequenceError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /tx_bad_seq|bad_seq/i.test(msg);
+}
+
+/**
+ * Submit a transaction and, if Horizon reports tx_bad_seq, refresh the account
+ * sequence and rebuild/resubmit up to `maxRetries` times.
+ */
+export async function submitWithStaleSequenceRecovery(
+  opts: StaleSequenceRecoveryOpts,
+): Promise<StaleSequenceRecoveryResult> {
+  const { client, sourceKeypair, buildTx } = opts;
+  const maxRetries = opts.maxRetries ?? 2;
+  if (!Number.isInteger(maxRetries) || maxRetries < 0) {
+    throw new Error("submitWithStaleSequenceRecovery: maxRetries must be a non-negative integer");
+  }
+
+  let attempts = 0;
+  let sequence = (await client.horizon.loadAccount(sourceKeypair.publicKey())).sequenceNumber();
+
+  for (;;) {
+    attempts += 1;
+    const tx = await buildTx(sequence);
+    tx.sign(sourceKeypair);
+    try {
+      const result = await client.horizon.submitTransaction(tx);
+      return { hash: result.hash, attempts, sequence };
+    } catch (err) {
+      if (!isBadSequenceError(err) || attempts > maxRetries) {
+        throw err;
+      }
+      const refreshed = await refreshAccountSequence({
+        client,
+        publicKey: sourceKeypair.publicKey(),
+      });
+      sequence = refreshed.sequence;
+    }
+  }
+}

@@ -120,6 +120,59 @@ export interface FeeEstimate {
 }
 
 /**
+ * Options for estimating a fee-bump bid from recent ledger fee statistics.
+ */
+export interface FeeBumpBidOptions {
+  /**
+   * Percentile of the `fee_charged` distribution to use as the base bid.
+   * Must be one of: min | p10 | p20 | p30 | p40 | p50 | p60 | p70 | p80 |
+   * p90 | p95 | p99 | max. Defaults to 'p90'.
+   */
+  percentile?: keyof FeePercentiles;
+  /**
+   * Multiplier applied to the percentile fee when surge pricing is active
+   * (i.e. `ledgerCapacityUsage >= surgeThreshold`). Must be a finite number
+   * >= 1. Defaults to 1.5.
+   */
+  surgeMultiplier?: number;
+  /**
+   * Ledger capacity utilisation fraction at or above which surge pricing is
+   * considered active. Must be a finite number in [0, 1]. Defaults to 0.5.
+   */
+  surgeThreshold?: number;
+  /**
+   * Minimum bid in stroops (floor). Must be a finite number >= 0 and <= cap.
+   * Defaults to 0.
+   */
+  floorStroops?: number;
+  /**
+   * Hard cap on the bid in stroops. Must be a finite number >= 0 and >= floor.
+   * Defaults to 1_000_000 stroops (0.1 XLM).
+   */
+  capStroops?: number;
+}
+
+/**
+ * Result of a fee-bump bid estimation.
+ */
+export interface FeeBumpBidEstimate {
+  /** Recommended fee-bump bid per operation in stroops (integer). */
+  bidStroops: number;
+  /** Whether surge pricing was detected for this estimate. */
+  isSurge: boolean;
+  /** The percentile key used as the base for the bid. */
+  percentileUsed: keyof FeePercentiles;
+  /** The surge multiplier that was applied (1 when not in surge). */
+  multiplierApplied: number;
+  /** The floor bound that was applied. */
+  floorStroops: number;
+  /** The hard cap bound that was applied. */
+  capStroops: number;
+  /** The raw (unbounded) bid before floor/cap clamping, in stroops. */
+  rawBidStroops: number;
+}
+
+/**
  * Options for building a fee-bump transaction with the dynamically estimated fee.
  */
 export interface DynamicFeeBumpOpts {
@@ -233,6 +286,104 @@ export class FeeEstimator {
       appliedCapStroops: this.maxFeeStroops,
     };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Fee-bump bid estimation from recent ledger fee statistics
+// ---------------------------------------------------------------------------
+
+const VALID_PERCENTILE_KEYS: ReadonlyArray<keyof FeePercentiles> = PERCENTILE_ORDER;
+
+/**
+ * Estimates a bounded fee-bump bid from a Horizon fee statistics snapshot.
+ *
+ * Behavior:
+ *  - Selects the configured percentile from `stats.feeCharged`.
+ *  - Never bids below `stats.lastLedgerBaseFee` (network minimum).
+ *  - When `stats.ledgerCapacityUsage >= surgeThreshold`, multiplies the base
+ *    bid by `surgeMultiplier` to improve inclusion odds during congestion.
+ *  - Clamps the result to `[floorStroops, capStroops]` and rounds up to an
+ *    integer number of stroops.
+ *
+ * Defaults: percentile 'p90', surgeMultiplier 1.5, surgeThreshold 0.5,
+ * floorStroops 0, capStroops 1_000_000.
+ *
+ * Failure semantics: throws a `RangeError` (or `TypeError` for non-numeric
+ * values) when inputs are invalid — non-finite or negative fees, an unknown
+ * percentile key, a surge multiplier below 1, a surge threshold outside
+ * [0, 1], or a cap lower than the floor.
+ */
+export function estimateFeeBumpBid(
+  stats: HorizonFeeStats,
+  options: FeeBumpBidOptions = {},
+): FeeBumpBidEstimate {
+  if (!stats || typeof stats !== 'object') {
+    throw new TypeError('stats must be a HorizonFeeStats object');
+  }
+
+  const percentile = options.percentile ?? 'p90';
+  if (!VALID_PERCENTILE_KEYS.includes(percentile)) {
+    throw new RangeError(`Invalid percentile key: ${String(percentile)}`);
+  }
+
+  const surgeMultiplier = options.surgeMultiplier ?? 1.5;
+  if (!Number.isFinite(surgeMultiplier) || surgeMultiplier < 1) {
+    throw new RangeError('surgeMultiplier must be a finite number >= 1');
+  }
+
+  const surgeThreshold = options.surgeThreshold ?? 0.5;
+  if (!Number.isFinite(surgeThreshold) || surgeThreshold < 0 || surgeThreshold > 1) {
+    throw new RangeError('surgeThreshold must be a finite number in [0, 1]');
+  }
+
+  const floorStroops = options.floorStroops ?? 0;
+  if (!Number.isFinite(floorStroops) || floorStroops < 0) {
+    throw new RangeError('floorStroops must be a finite number >= 0');
+  }
+
+  const capStroops = options.capStroops ?? 1_000_000;
+  if (!Number.isFinite(capStroops) || capStroops < 0) {
+    throw new RangeError('capStroops must be a finite number >= 0');
+  }
+  if (capStroops < floorStroops) {
+    throw new RangeError('capStroops must be >= floorStroops');
+  }
+
+  const capacityUsage = Number(stats.ledgerCapacityUsage);
+  if (!Number.isFinite(capacityUsage) || capacityUsage < 0) {
+    throw new RangeError('stats.ledgerCapacityUsage must be a finite number >= 0');
+  }
+
+  const lastLedgerBaseFee = Number(stats.lastLedgerBaseFee);
+  if (!Number.isFinite(lastLedgerBaseFee) || lastLedgerBaseFee < 0) {
+    throw new RangeError('stats.lastLedgerBaseFee must be a finite number >= 0');
+  }
+
+  const percentileFee = Number(stats.feeCharged?.[percentile]);
+  if (!Number.isFinite(percentileFee) || percentileFee < 0) {
+    throw new RangeError(
+      `stats.feeCharged.${String(percentile)} must be a finite number >= 0`,
+    );
+  }
+
+  const isSurge = capacityUsage >= surgeThreshold;
+  const multiplierApplied = isSurge ? surgeMultiplier : 1;
+
+  const baseBid = Math.max(percentileFee, lastLedgerBaseFee);
+  const rawBidStroops = baseBid * multiplierApplied;
+
+  const clamped = Math.min(Math.max(rawBidStroops, floorStroops), capStroops);
+  const bidStroops = Math.ceil(clamped);
+
+  return {
+    bidStroops,
+    isSurge,
+    percentileUsed: percentile,
+    multiplierApplied,
+    floorStroops,
+    capStroops,
+    rawBidStroops,
+  };
 }
 
 // ---------------------------------------------------------------------------
