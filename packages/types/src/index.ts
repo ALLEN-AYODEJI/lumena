@@ -501,3 +501,129 @@ export type { PolicyViolatedEventData } from "./webhook.js";
  * ```
  */
 export type { BalanceLowEventData } from "./webhook.js";
+
+/**
+ * Health status of a Horizon endpoint.
+ *
+ * @example
+ * ```ts
+ * const status: HorizonEndpointHealth = "healthy";
+ * ```
+ */
+export type { HorizonEndpointHealth } from "./horizon.js";
+
+/**
+ * Configuration for a single Horizon endpoint.
+ *
+ * @example
+ * ```ts
+ * const endpoint: HorizonEndpointConfig = {
+ *   url: "https://horizon-testnet.stellar.org",
+ *   weight: 1,
+ * };
+ * ```
+ */
+export type { HorizonEndpointConfig } from "./horizon.js";
+
+/**
+ * Configuration for Horizon endpoint failover.
+ *
+ * @example
+ * ```ts
+ * const config: HorizonFailoverConfig = {
+ *   endpoints: [{ url: "https://horizon-testnet.stellar.org" }],
+ *   failureThreshold: 3,
+ *   cooldownMs: 30_000,
+ * };
+ * ```
+ */
+export type { HorizonFailoverConfig } from "./horizon.js";
+
+/**
+ * Snapshot of a Horizon endpoint's health state.
+ *
+ * @example
+ * ```ts
+ * const state: HorizonEndpointState = {
+ *   url: "https://horizon-testnet.stellar.org",
+ *   health: "healthy",
+ *   consecutiveFailures: 0,
+ * };
+ * ```
+ */
+export type { HorizonEndpointState } from "./horizon.js";
+
+/**
+ * Configuration for the Stellar RPC client.
+ *
+ * @example
+ * ```ts
+ * const config: StellarRpcConfig = {
+ *   url: "https://soroban-testnet.stellar.org",
+ *   timeoutMs: 30_000,
+ * };
+ * ```
+ */
+export type { StellarRpcConfig } from "./rpc.js";
+
+/**
+ * Result of a Stellar RPC health check.
+ *
+ * @example
+ * ```ts
+ * const health: StellarRpcHealth = { status: "healthy" };
+ * ```
+ */
+export type { StellarRpcHealth } from "./rpc.js";
+
+/**
+ * Lifecycle state of a submitted transaction.
+ *
+ * @example
+ * ```ts
+ * const status: TransactionTrackingStatus = "pending";
+ * ```
+ */
+export type { TransactionTrackingStatus } from "./tracking.js";
+
+/**
+ * Configuration for tracking a submitted transaction.
+ *
+ * @example
+ * ```ts
+ * const config: TransactionTrackingConfig = {
+ *   hash: "abc123...",
+ *   pollIntervalMs: 1_000,
+ *   timeoutMs: 60_000,
+ * };
+ * ```
+ */
+export type { TransactionTrackingConfig } from "./tracking.js";
+
+/**
+ * Snapshot of a tracked transaction's state.
+ *
+ * @example
+ * ```ts
+ * const state: TransactionTrackingState = {
+ *   hash: "abc123...",
+ *   status: "pending",
+ *   attempts: 1,
+ * };
+ * ```
+ */
+export type { TransactionTrackingState } from "./tracking.js";
+
+/**
+ * Event emitted as a tracked transaction changes state.
+ *
+ * @example
+ * ```ts
+ * const event: TransactionTrackingEvent = {
+ *   hash: "abc123...",
+ *   status: "success",
+ *   timestamp: Date.now(),
+ * };
+ * ```
+ */
+export type { TransactionTrackingEvent } from "./tracking.js";

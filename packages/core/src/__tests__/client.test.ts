@@ -166,3 +166,116 @@ describe("core/client configuration", () => {
     });
   });
 });
+
+describe("core/client horizon endpoint failover", () => {
+  const PRIMARY = "https://primary.example.test";
+  const SECONDARY = "https://secondary.example.test";
+  const TERTIARY = "https://tertiary.example.test";
+
+  function makeClient(
+    endpoints: string[],
+    options: { cooldownMs?: number; now?: () => number } = {},
+  ) {
+    return new StellarClient({
+      network: "testnet",
+      horizonEndpoints: endpoints,
+      horizonCooldownMs: options.cooldownMs,
+      now: options.now,
+    });
+  }
+
+  it("selects the first healthy endpoint by default", () => {
+    const client = makeClient([PRIMARY, SECONDARY]);
+    expect(client.getHealthyHorizonEndpoint()).toBe(PRIMARY);
+  });
+
+  it("fails over to the next endpoint when the primary errors", async () => {
+    const client = makeClient([PRIMARY, SECONDARY]);
+    const calls: string[] = [];
+
+    const result = await client.withHorizonFailover(async (endpoint) => {
+      calls.push(endpoint);
+      if (endpoint === PRIMARY) {
+        throw new Error("primary down");
+      }
+      return "ok";
+    });
+
+    expect(result).toBe("ok");
+    expect(calls).toEqual([PRIMARY, SECONDARY]);
+    expect(client.getHealthyHorizonEndpoint()).toBe(SECONDARY);
+  });
+
+  it("skips unhealthy endpoints until cooldown elapses, then recovers", async () => {
+    let now = 1_000;
+    const client = makeClient([PRIMARY, SECONDARY], {
+      cooldownMs: 5_000,
+      now: () => now,
+    });
+
+    await client.withHorizonFailover(async (endpoint) => {
+      if (endpoint === PRIMARY) throw new Error("primary down");
+      return "ok";
+    });
+
+    expect(client.getHealthyHorizonEndpoint()).toBe(SECONDARY);
+
+    // Still within cooldown: primary remains skipped.
+    now = 3_000;
+    const duringCooldown: string[] = [];
+    await client.withHorizonFailover(async (endpoint) => {
+      duringCooldown.push(endpoint);
+      return "ok";
+    });
+    expect(duringCooldown).toEqual([SECONDARY]);
+
+    // After cooldown: primary is eligible again.
+    now = 10_000;
+    expect(client.getHealthyHorizonEndpoint()).toBe(PRIMARY);
+  });
+
+  it("throws when all endpoints fail", async () => {
+    const client = makeClient([PRIMARY, SECONDARY]);
+    const calls: string[] = [];
+
+    await expect(
+      client.withHorizonFailover(async (endpoint) => {
+        calls.push(endpoint);
+        throw new Error(`down: ${endpoint}`);
+      }),
+    ).rejects.toThrow();
+
+    expect(calls).toEqual([PRIMARY, SECONDARY]);
+  });
+
+  it("rejects invalid endpoint configuration", () => {
+    expect(() => makeClient([])).toThrow();
+    expect(() => makeClient(["not-a-url"])).toThrow();
+    expect(() => makeClient([PRIMARY, PRIMARY])).toThrow();
+    expect(() =>
+      makeClient([PRIMARY], { cooldownMs: -1 }),
+    ).toThrow();
+  });
+
+  it("handles a single endpoint boundary case", async () => {
+    const client = makeClient([PRIMARY]);
+    const result = await client.withHorizonFailover(async () => "ok");
+    expect(result).toBe("ok");
+    expect(client.getHealthyHorizonEndpoint()).toBe(PRIMARY);
+  });
+
+  it("supports three endpoints and rotates past multiple failures", async () => {
+    const client = makeClient([PRIMARY, SECONDARY, TERTIARY]);
+    const calls: string[] = [];
+
+    const result = await client.withHorizonFailover(async (endpoint) => {
+      calls.push(endpoint);
+      if (endpoint !== TERTIARY) throw new Error("down");
+      return "ok";
+    });
+
+    expect(result).toBe("ok");
+    expect(calls).toEqual([PRIMARY, SECONDARY, TERTIARY]);
+    expect(client.getHealthyHorizonEndpoint()).toBe(TERTIARY);
+  });
+});

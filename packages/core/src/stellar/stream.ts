@@ -16,7 +16,7 @@ import {
   type BackoffOptions,
 } from '../../utils/retry';
 
-export type StreamTopic = 'payments' | 'account' | 'contract';
+export type StreamTopic = 'payments' | 'account' | 'contract' | 'transaction';
 
 export type ConnectionState =
   | 'idle'
@@ -55,7 +55,24 @@ export interface ContractEvent {
   raw: unknown;
 }
 
-export type StreamEvent = PaymentEvent | AccountEvent | ContractEvent;
+export type TransactionEventStatus = 'pending' | 'success' | 'failed';
+
+export interface TransactionEvent {
+  id: string;
+  pagingToken: string;
+  type: 'transaction';
+  hash: string;
+  status: TransactionEventStatus;
+  ledger?: number;
+  resultCode?: string;
+  raw: unknown;
+}
+
+export type StreamEvent =
+  | PaymentEvent
+  | AccountEvent
+  | ContractEvent
+  | TransactionEvent;
 
 export interface SubscriptionParams {
   /** Horizon account for payments/account topics. */
@@ -66,6 +83,8 @@ export interface SubscriptionParams {
   topics?: string[];
   /** Optional starting cursor. */
   cursor?: string;
+  /** Transaction hash for the transaction topic. */
+  transactionHash?: string;
 }
 
 export interface Subscription {
@@ -338,6 +357,14 @@ export class StreamClient {
     if (topic === 'contract') {
       return toWebSocketUrl(this.sorobanUrl, '/events');
     }
+    if (topic === 'transaction') {
+      const hash = params.transactionHash ?? '';
+      const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
+      return toWebSocketUrl(
+        this.horizonUrl,
+        `/transactions/${encodeURIComponent(hash)}${query}`,
+      );
+    }
     if (topic === 'account') {
       const account = params.account ?? '';
       const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
@@ -367,6 +394,14 @@ export class StreamClient {
           topics: params.topics,
           cursor,
         },
+      });
+    }
+    if (topic === 'transaction') {
+      return JSON.stringify({
+        type: 'subscribe',
+        topic,
+        transactionHash: params.transactionHash,
+        cursor,
       });
     }
     return JSON.stringify({
@@ -466,6 +501,47 @@ export class StreamClient {
       };
     }
 
+    if (subscription.topic === 'transaction') {
+      const rawStatus: unknown =
+        parsed?.status ?? parsed?.state ?? parsed?.result?.status;
+      let status: TransactionEventStatus = 'pending';
+      if (rawStatus === 'success' || rawStatus === 'confirmed') {
+        status = 'success';
+      } else if (
+        rawStatus === 'failed' ||
+        rawStatus === 'error' ||
+        rawStatus === 'rejected'
+      ) {
+        status = 'failed';
+      }
+      const ledgerRaw = parsed?.ledger ?? parsed?.ledger_attr ?? parsed?.ledgerAttr;
+      const ledger =
+        typeof ledgerRaw === 'number'
+          ? ledgerRaw
+          : typeof ledgerRaw === 'string' && ledgerRaw.trim() !== ''
+            ? Number(ledgerRaw)
+            : undefined;
+      return {
+        id,
+        pagingToken,
+        type: 'transaction',
+        hash:
+          parsed?.hash ??
+          parsed?.transaction_hash ??
+          parsed?.transactionHash ??
+          subscription.params.transactionHash ??
+          '',
+        status,
+        ledger: Number.isFinite(ledger) ? ledger : undefined,
+        resultCode:
+          parsed?.result_code ??
+          parsed?.resultCode ??
+          parsed?.result?.code ??
+          undefined,
+        raw: parsed,
+      };
+    }
+
     if (subscription.topic === 'account') {
       return {
         id,
@@ -529,6 +605,115 @@ export class StreamClient {
       // Re-issue the subscription, replaying the last cursor.
       this.openSubscription(subscription);
     }
+  }
+
+  /**
+   * Track a submitted transaction from pending to its final state.
+   *
+   * Subscribes to the `transaction` topic for the given hash and resolves with
+   * the first terminal event (`success` or `failed`). Pending events are
+   * forwarded to the `event` listeners as they arrive. Rejects on timeout,
+   * abort, or client close. The subscription is always cleaned up.
+   */
+  trackTransaction(
+    transactionHash: string,
+    options: { timeoutMs?: number } = {},
+  ): Promise<TransactionEvent> {
+    if (!transactionHash || typeof transactionHash !== 'string') {
+      return Promise.reject(new Error('transactionHash is required'));
+    }
+    if (this.closed || this.signal?.aborted) {
+      return Promise.reject(new Error('StreamClient is closed'));
+    }
+
+    return new Promise<TransactionEvent>((resolve, reject) => {
+      let settled = false;
+      let subscriptionId: string | null = null;
+      let timeoutHandle: unknown = null;
+      let offEvent: (() => void) | null = null;
+      let offError: (() => void) | null = null;
+      let offState: (() => void) | null = null;
+
+      const cleanup = (): void => {
+        if (timeoutHandle !== null) {
+          this.clearTimeoutFn(timeoutHandle);
+          timeoutHandle = null;
+        }
+        if (offEvent) {
+          offEvent();
+          offEvent = null;
+        }
+        if (offError) {
+          offError();
+          offError = null;
+        }
+        if (offState) {
+          offState();
+          offState = null;
+        }
+        if (subscriptionId !== null) {
+          this.unsubscribe(subscriptionId);
+          subscriptionId = null;
+        }
+      };
+
+      const finish = (event: TransactionEvent): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(event);
+      };
+
+      const fail = (err: unknown): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      };
+
+      offEvent = this.on('event', (event, subscription) => {
+        if (subscription.id !== subscriptionId) {
+          return;
+        }
+        if (event.type !== 'transaction') {
+          return;
+        }
+        if (event.status === 'success' || event.status === 'failed') {
+          finish(event);
+        }
+      });
+
+      offError = this.on('error', (err) => {
+        fail(err);
+      });
+
+      offState = this.on('state', (state) => {
+        if (state === 'closed') {
+          fail(new Error('StreamClient closed while tracking transaction'));
+        }
+      });
+
+      const timeoutMs = options.timeoutMs;
+      if (typeof timeoutMs === 'number' && timeoutMs > 0) {
+        timeoutHandle = this.setTimeoutFn(() => {
+          fail(
+            new Error(
+              `Timed out tracking transaction ${transactionHash} after ${timeoutMs}ms`,
+            ),
+          );
+        }, timeoutMs);
+      }
+
+      try {
+        subscriptionId = this.subscribe('transaction', { transactionHash });
+      } catch (err) {
+        fail(err);
+      }
+    });
   }
 
 }

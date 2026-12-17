@@ -1,114 +1,432 @@
-import { describe, it, expect, vi } from "vitest";
-import { SponsorReserveService } from "../fee-sponsor/reserves.js";
-import type { StellarClient } from "@lumen/core";
+import { describe, it, expect, beforeEach, jest } from '@jest/globals';
 
-const SPONSOR = "GSPONSORPUBLICKEYEXAMPLE1234567890";
-const OTHER = "GOTHERSPONSOREXAMPLE1234567890";
-const WALLET_A = "GWALLETAEXAMPLE1234567890";
-const WALLET_B = "GWALLETBEXAMPLE1234567890";
-const MERGED = "GMERGEDWALLETEXAMPLE1234567890";
+import {
+  SponsorReserveExposureReportService,
+  SponsorReserveExposureReportError,
+  SponsorReserveExposureReportErrorCode,
+  DEFAULT_SPONSOR_RESERVE_EXPOSURE_LIMIT,
+  MAX_SPONSOR_RESERVE_EXPOSURE_LIMIT,
+  type SponsorReserveExposureReport,
+  type SponsorReserveExposureEntry,
+  type SponsorReserveExposureRepository,
+  type SponsorReserveExposureReportOptions,
+} from '../services/sponsor-reserve-exposure-report';
 
-const accounts: Record<string, unknown> = {
-  [SPONSOR]: { num_sponsoring: 7, balances: [], signers: [] },
-  [WALLET_A]: {
-    sponsor: SPONSOR,
-    balances: [
-      { asset_type: "native" },
-      { asset_type: "credit_alphanum4", sponsor: SPONSOR },
-      { asset_type: "credit_alphanum4", sponsor: OTHER },
-    ],
-    signers: [
-      { key: WALLET_A },
-      { key: "GSERVERCOSIGNER", sponsor: SPONSOR },
-    ],
-    data_attr: { "config.memo_required": "MQ==", nickname: "YWxpY2U=" },
-  },
-  [WALLET_B]: {
-    sponsor: SPONSOR,
-    balances: [{ asset_type: "native" }],
-    signers: [{ key: WALLET_B }],
-  },
-};
+const VALID_WALLET = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
+const VALID_WALLET_2 = 'GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBXQ';
 
-function createService() {
-  const client = {
-    config: { horizonUrl: "https://horizon-testnet.stellar.org/" },
-    horizon: {
-      loadAccount: vi.fn(async (address: string) => {
-        if (!(address in accounts)) {
-          throw Object.assign(new Error("Not Found"), { response: { status: 404 } });
-        }
-        return accounts[address];
-      }),
-    },
-  } as unknown as StellarClient;
-
-  const dataSponsors: Record<string, string | undefined> = {
-    [`${WALLET_A}/config.memo_required`]: SPONSOR,
-    [`${WALLET_A}/nickname`]: undefined,
-  };
-  const fetchImpl = vi.fn(async (url: string) => {
-    const match = /\/accounts\/([^/]+)\/data\/(.+)$/.exec(url);
-    const key = `${match?.[1]}/${decodeURIComponent(match?.[2] ?? "")}`;
-    return new Response(JSON.stringify({ value: "", sponsor: dataSponsors[key] }), {
-      status: 200,
-    });
-  }) as unknown as typeof fetch;
-
+function makeEntry(overrides: Partial<SponsorReserveExposureEntry> = {}): SponsorReserveExposureEntry {
   return {
-    service: new SponsorReserveService({ client, sponsorPublicKey: SPONSOR, fetchImpl }),
-    fetchImpl,
+    wallet: VALID_WALLET,
+    asset: 'native',
+    sponsoredBalance: '1000000',
+    reserveBalance: '500000',
+    exposure: '500000',
+    entryCount: 2,
+    lastUpdatedAt: '2024-01-01T00:00:00.000Z',
+    ...overrides,
   };
 }
 
-describe("SponsorReserveService", () => {
-  it("counts reserves sponsored for a wallet by entry type", async () => {
-    const { service, fetchImpl } = createService();
+function makeRepository(
+  entries: SponsorReserveExposureEntry[] = [],
+): jest.Mocked<SponsorReserveExposureRepository> {
+  return {
+    listExposureByWallet: jest.fn(async () => entries),
+    getExposureForWallet: jest.fn(async (wallet: string) =>
+      entries.filter((entry) => entry.wallet === wallet),
+    ),
+  } as unknown as jest.Mocked<SponsorReserveExposureRepository>;
+}
 
-    const entry = await service.getWalletReserves(WALLET_A);
+describe('SponsorReserveExposureReportService', () => {
+  let repository: jest.Mocked<SponsorReserveExposureRepository>;
+  let service: SponsorReserveExposureReportService;
 
-    expect(entry).toEqual({
-      address: WALLET_A,
-      accountSponsored: true,
-      trustlines: 1,
-      signers: 1,
-      dataEntries: 1,
-      reserves: 5,
-      lockedXlm: 2.5,
+  beforeEach(() => {
+    repository = makeRepository();
+    service = new SponsorReserveExposureReportService(repository);
+  });
+
+  describe('generateReport', () => {
+    it('returns an empty report when there is no exposure data', async () => {
+      const report = await service.generateReport();
+
+      expect(report).toEqual<SponsorReserveExposureReport>({
+        generatedAt: expect.any(String),
+        entries: [],
+        totals: {
+          walletCount: 0,
+          entryCount: 0,
+          totalSponsoredBalance: '0',
+          totalReserveBalance: '0',
+          totalExposure: '0',
+        },
+        truncated: false,
+        limit: DEFAULT_SPONSOR_RESERVE_EXPOSURE_LIMIT,
+      });
+      expect(repository.listExposureByWallet).toHaveBeenCalledTimes(1);
     });
-    expect(fetchImpl).toHaveBeenCalledWith(
-      `https://horizon-testnet.stellar.org/accounts/${WALLET_A}/data/config.memo_required`,
-    );
+
+    it('aggregates entries and computes totals for a successful report', async () => {
+      repository.listExposureByWallet.mockResolvedValue([
+        makeEntry({
+          wallet: VALID_WALLET,
+          asset: 'native',
+          sponsoredBalance: '1000000',
+          reserveBalance: '500000',
+          exposure: '500000',
+          entryCount: 2,
+        }),
+        makeEntry({
+          wallet: VALID_WALLET,
+          asset: 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN',
+          sponsoredBalance: '250000',
+          reserveBalance: '100000',
+          exposure: '150000',
+          entryCount: 1,
+        }),
+        makeEntry({
+          wallet: VALID_WALLET_2,
+          asset: 'native',
+          sponsoredBalance: '400000',
+          reserveBalance: '400000',
+          exposure: '0',
+          entryCount: 3,
+        }),
+      ]);
+
+      const report = await service.generateReport();
+
+      expect(report.entries).toHaveLength(3);
+      expect(report.totals).toEqual({
+        walletCount: 2,
+        entryCount: 6,
+        totalSponsoredBalance: '1650000',
+        totalReserveBalance: '1000000',
+        totalExposure: '650000',
+      });
+      expect(report.truncated).toBe(false);
+      expect(report.limit).toBe(DEFAULT_SPONSOR_RESERVE_EXPOSURE_LIMIT);
+      expect(Date.parse(report.generatedAt)).not.toBeNaN();
+    });
+
+    it('sorts entries by exposure descending and then by wallet ascending', async () => {
+      repository.listExposureByWallet.mockResolvedValue([
+        makeEntry({ wallet: VALID_WALLET_2, exposure: '100' }),
+        makeEntry({ wallet: VALID_WALLET, exposure: '500' }),
+        makeEntry({ wallet: VALID_WALLET, asset: 'USDC', exposure: '500' }),
+      ]);
+
+      const report = await service.generateReport();
+
+      expect(report.entries.map((entry) => entry.exposure)).toEqual(['500', '500', '100']);
+      expect(report.entries[0].wallet).toBe(VALID_WALLET);
+      expect(report.entries[1].wallet).toBe(VALID_WALLET);
+      expect(report.entries[2].wallet).toBe(VALID_WALLET_2);
+    });
+
+    it('filters by a single valid wallet', async () => {
+      repository.getExposureForWallet.mockResolvedValue([
+        makeEntry({ wallet: VALID_WALLET, exposure: '500000' }),
+      ]);
+
+      const report = await service.generateReport({ wallet: VALID_WALLET });
+
+      expect(repository.getExposureForWallet).toHaveBeenCalledWith(VALID_WALLET);
+      expect(repository.listExposureByWallet).not.toHaveBeenCalled();
+      expect(report.entries).toHaveLength(1);
+      expect(report.entries[0].wallet).toBe(VALID_WALLET);
+      expect(report.totals.walletCount).toBe(1);
+    });
+
+    it('filters by multiple valid wallets', async () => {
+      repository.listExposureByWallet.mockResolvedValue([
+        makeEntry({ wallet: VALID_WALLET, exposure: '500000' }),
+        makeEntry({ wallet: VALID_WALLET_2, exposure: '250000' }),
+        makeEntry({
+          wallet: 'GCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC',
+          exposure: '999999',
+        }),
+      ]);
+
+      const report = await service.generateReport({
+        wallets: [VALID_WALLET, VALID_WALLET_2],
+      });
+
+      expect(report.entries).toHaveLength(2);
+      expect(report.entries.map((entry) => entry.wallet).sort()).toEqual(
+        [VALID_WALLET, VALID_WALLET_2].sort(),
+      );
+      expect(report.totals.totalExposure).toBe('750000');
+    });
+
+    it('deduplicates repeated wallet filters', async () => {
+      repository.listExposureByWallet.mockResolvedValue([
+        makeEntry({ wallet: VALID_WALLET, exposure: '500000' }),
+      ]);
+
+      const report = await service.generateReport({
+        wallets: [VALID_WALLET, VALID_WALLET],
+      });
+
+      expect(report.entries).toHaveLength(1);
+      expect(report.totals.totalExposure).toBe('500000');
+    });
+
+    it('filters by asset when provided', async () => {
+      repository.listExposureByWallet.mockResolvedValue([
+        makeEntry({ wallet: VALID_WALLET, asset: 'native', exposure: '500000' }),
+        makeEntry({ wallet: VALID_WALLET, asset: 'USDC', exposure: '250000' }),
+      ]);
+
+      const report = await service.generateReport({ asset: 'native' });
+
+      expect(report.entries).toHaveLength(1);
+      expect(report.entries[0].asset).toBe('native');
+      expect(report.totals.totalExposure).toBe('500000');
+    });
+
+    it('applies the default limit and marks the report truncated when exceeded', async () => {
+      const entries = Array.from({ length: DEFAULT_SPONSOR_RESERVE_EXPOSURE_LIMIT + 5 }, (_, i) =>
+        makeEntry({
+          wallet: VALID_WALLET,
+          asset: `ASSET_${i}`,
+          exposure: String(DEFAULT_SPONSOR_RESERVE_EXPOSURE_LIMIT + 5 - i),
+        }),
+      );
+      repository.listExposureByWallet.mockResolvedValue(entries);
+
+      const report = await service.generateReport();
+
+      expect(report.entries).toHaveLength(DEFAULT_SPONSOR_RESERVE_EXPOSURE_LIMIT);
+      expect(report.truncated).toBe(true);
+      expect(report.limit).toBe(DEFAULT_SPONSOR_RESERVE_EXPOSURE_LIMIT);
+    });
+
+    it('does not mark the report truncated when entry count equals the limit', async () => {
+      const entries = Array.from({ length: 3 }, (_, i) =>
+        makeEntry({ wallet: VALID_WALLET, asset: `ASSET_${i}`, exposure: String(3 - i) }),
+      );
+      repository.listExposureByWallet.mockResolvedValue(entries);
+
+      const report = await service.generateReport({ limit: 3 });
+
+      expect(report.entries).toHaveLength(3);
+      expect(report.truncated).toBe(false);
+      expect(report.limit).toBe(3);
+    });
+
+    it('accepts the maximum allowed limit', async () => {
+      repository.listExposureByWallet.mockResolvedValue([makeEntry()]);
+
+      const report = await service.generateReport({ limit: MAX_SPONSOR_RESERVE_EXPOSURE_LIMIT });
+
+      expect(report.limit).toBe(MAX_SPONSOR_RESERVE_EXPOSURE_LIMIT);
+    });
+
+    it('rejects a limit of zero', async () => {
+      await expect(service.generateReport({ limit: 0 })).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.INVALID_LIMIT,
+      });
+      expect(repository.listExposureByWallet).not.toHaveBeenCalled();
+    });
+
+    it('rejects a negative limit', async () => {
+      await expect(service.generateReport({ limit: -1 })).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.INVALID_LIMIT,
+      });
+      expect(repository.listExposureByWallet).not.toHaveBeenCalled();
+    });
+
+    it('rejects a non-integer limit', async () => {
+      await expect(service.generateReport({ limit: 1.5 })).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.INVALID_LIMIT,
+      });
+      expect(repository.listExposureByWallet).not.toHaveBeenCalled();
+    });
+
+    it('rejects a limit above the maximum', async () => {
+      await expect(
+        service.generateReport({ limit: MAX_SPONSOR_RESERVE_EXPOSURE_LIMIT + 1 }),
+      ).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.INVALID_LIMIT,
+      });
+      expect(repository.listExposureByWallet).not.toHaveBeenCalled();
+    });
+
+    it('rejects an invalid wallet filter', async () => {
+      await expect(service.generateReport({ wallet: 'not-a-wallet' })).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.INVALID_WALLET,
+      });
+      expect(repository.getExposureForWallet).not.toHaveBeenCalled();
+      expect(repository.listExposureByWallet).not.toHaveBeenCalled();
+    });
+
+    it('rejects an empty wallet filter string', async () => {
+      await expect(service.generateReport({ wallet: '' })).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.INVALID_WALLET,
+      });
+    });
+
+    it('rejects an invalid wallet in the wallets filter list', async () => {
+      await expect(
+        service.generateReport({ wallets: [VALID_WALLET, 'invalid'] }),
+      ).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.INVALID_WALLET,
+      });
+      expect(repository.listExposureByWallet).not.toHaveBeenCalled();
+    });
+
+    it('rejects when both wallet and wallets filters are provided', async () => {
+      await expect(
+        service.generateReport({ wallet: VALID_WALLET, wallets: [VALID_WALLET_2] }),
+      ).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.CONFLICTING_FILTERS,
+      });
+      expect(repository.listExposureByWallet).not.toHaveBeenCalled();
+    });
+
+    it('rejects an empty wallets filter list', async () => {
+      await expect(service.generateReport({ wallets: [] })).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.INVALID_WALLET,
+      });
+    });
+
+    it('rejects an empty asset filter', async () => {
+      await expect(service.generateReport({ asset: '   ' })).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.INVALID_ASSET,
+      });
+      expect(repository.listExposureByWallet).not.toHaveBeenCalled();
+    });
+
+    it('wraps repository failures in a report error', async () => {
+      repository.listExposureByWallet.mockRejectedValue(new Error('database unavailable'));
+
+      await expect(service.generateReport()).rejects.toBeInstanceOf(
+        SponsorReserveExposureReportError,
+      );
+      await expect(service.generateReport()).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.REPOSITORY_FAILURE,
+      });
+    });
+
+    it('wraps single-wallet repository failures in a report error', async () => {
+      repository.getExposureForWallet.mockRejectedValue(new Error('connection reset'));
+
+      await expect(service.generateReport({ wallet: VALID_WALLET })).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.REPOSITORY_FAILURE,
+      });
+    });
+
+    it('rejects malformed entries returned by the repository', async () => {
+      repository.listExposureByWallet.mockResolvedValue([
+        makeEntry({ exposure: 'not-a-number' }),
+      ]);
+
+      await expect(service.generateReport()).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.INVALID_ENTRY,
+      });
+    });
+
+    it('rejects entries with negative exposure values', async () => {
+      repository.listExposureByWallet.mockResolvedValue([
+        makeEntry({ exposure: '-1' }),
+      ]);
+
+      await expect(service.generateReport()).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.INVALID_ENTRY,
+      });
+    });
+
+    it('rejects entries with an invalid wallet address', async () => {
+      repository.listExposureByWallet.mockResolvedValue([
+        makeEntry({ wallet: 'invalid-wallet' }),
+      ]);
+
+      await expect(service.generateReport()).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.INVALID_ENTRY,
+      });
+    });
+
+    it('handles large exposure values without precision loss', async () => {
+      const large = '9223372036854775807';
+      repository.listExposureByWallet.mockResolvedValue([
+        makeEntry({ exposure: large, sponsoredBalance: large, reserveBalance: '0' }),
+        makeEntry({ wallet: VALID_WALLET_2, exposure: '1', sponsoredBalance: '1', reserveBalance: '0' }),
+      ]);
+
+      const report = await service.generateReport();
+
+      expect(report.totals.totalExposure).toBe('9223372036854775808');
+    });
+
+    it('does not mutate the entries returned by the repository', async () => {
+      const original = [
+        makeEntry({ wallet: VALID_WALLET_2, exposure: '100' }),
+        makeEntry({ wallet: VALID_WALLET, exposure: '500' }),
+      ];
+      const snapshot = JSON.parse(JSON.stringify(original));
+      repository.listExposureByWallet.mockResolvedValue(original);
+
+      await service.generateReport();
+
+      expect(original).toEqual(snapshot);
+    });
   });
 
-  it("matches Horizon num_sponsoring across all wallets", async () => {
-    const { service } = createService();
+  describe('getWalletExposure', () => {
+    it('returns the exposure entries for a valid wallet', async () => {
+      repository.getExposureForWallet.mockResolvedValue([
+        makeEntry({ wallet: VALID_WALLET, exposure: '500000' }),
+      ]);
 
-    const report = await service.getReport([WALLET_A, WALLET_B, WALLET_A]);
+      const entries = await service.getWalletExposure(VALID_WALLET);
 
-    expect(report.wallets.map((w) => w.reserves)).toEqual([5, 2]);
-    expect(report.trackedReserves).toBe(7);
-    expect(report.numSponsoring).toBe(7);
-    expect(report.trackedReserves).toBe(report.numSponsoring);
-    expect(report.untrackedReserves).toBe(0);
-    expect(report.lockedXlm).toBe(3.5);
+      expect(repository.getExposureForWallet).toHaveBeenCalledWith(VALID_WALLET);
+      expect(entries).toHaveLength(1);
+      expect(entries[0].exposure).toBe('500000');
+    });
+
+    it('returns an empty list when the wallet has no exposure', async () => {
+      repository.getExposureForWallet.mockResolvedValue([]);
+
+      const entries = await service.getWalletExposure(VALID_WALLET);
+
+      expect(entries).toEqual([]);
+    });
+
+    it('rejects an invalid wallet address', async () => {
+      await expect(service.getWalletExposure('bad-wallet')).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.INVALID_WALLET,
+      });
+      expect(repository.getExposureForWallet).not.toHaveBeenCalled();
+    });
+
+    it('wraps repository failures', async () => {
+      repository.getExposureForWallet.mockRejectedValue(new Error('timeout'));
+
+      await expect(service.getWalletExposure(VALID_WALLET)).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.REPOSITORY_FAILURE,
+      });
+    });
   });
 
-  it("reports untracked reserves when wallets are missing from the report", async () => {
-    const { service } = createService();
+  describe('constructor', () => {
+    it('throws when no repository is provided', () => {
+      expect(
+        () =>
+          new SponsorReserveExposureReportService(
+            undefined as unknown as SponsorReserveExposureRepository,
+          ),
+      ).toThrow(SponsorReserveExposureReportError);
+    });
 
-    const report = await service.getReport([WALLET_B]);
+    it('uses the default options when none are provided', () => {
+      const options: SponsorReserveExposureReportOptions = service.getOptions();
 
-    expect(report.trackedReserves).toBe(2);
-    expect(report.untrackedReserves).toBe(5);
-  });
-
-  it("treats merged or missing accounts as holding no reserves", async () => {
-    const { service } = createService();
-
-    const entry = await service.getWalletReserves(MERGED);
-
-    expect(entry.reserves).toBe(0);
-    expect(entry.accountSponsored).toBe(false);
+      expect(options.defaultLimit).toBe(DEFAULT_SPONSOR_RESERVE_EXPOSURE_LIMIT);
+      expect(options.maxLimit).toBe(MAX_SPONSOR_RESERVE_EXPOSURE_LIMIT);
+    });
   });
 });

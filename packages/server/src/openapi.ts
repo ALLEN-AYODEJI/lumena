@@ -437,6 +437,84 @@ export const openApiSpec = {
         },
       },
     },
+    "/sponsor/reserves/exposure": {
+      get: {
+        summary: "Sponsor Reserve Exposure Report by Wallet",
+        description:
+          "Reports the reserve exposure of the fee sponsor account broken down by sponsored wallet. " +
+          "For each wallet the report includes the number of sponsored ledger entries (subentries), " +
+          "the reserve amount those entries lock up on the sponsor account, and the share of the " +
+          "sponsor's total exposure. Exposure is computed from the sponsor account's sponsorship " +
+          "relationships as observed on the configured Stellar network. " +
+          "Requires admin RBAC; non-admin callers receive 403. " +
+          "Results are ordered by exposure descending, then by wallet address ascending, and can be " +
+          "paginated with limit and offset. " +
+          "Failure semantics: if the sponsor account is not configured the endpoint returns 503; " +
+          "if Horizon is unreachable or returns an error the endpoint returns 502 and no partial " +
+          "report is returned.",
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          {
+            name: "limit",
+            in: "query",
+            required: false,
+            schema: { type: "integer", minimum: 1, maximum: 200, default: 50 },
+            description: "Maximum number of wallet exposure entries to return.",
+          },
+          {
+            name: "offset",
+            in: "query",
+            required: false,
+            schema: { type: "integer", minimum: 0, default: 0 },
+            description: "Number of wallet exposure entries to skip for pagination.",
+          },
+          {
+            name: "wallet",
+            in: "query",
+            required: false,
+            schema: { type: "string" },
+            description:
+              "Restrict the report to a single sponsored wallet address. Must be a valid Stellar public key (G...).",
+            example: "GAD7654...",
+          },
+          {
+            name: "minExposure",
+            in: "query",
+            required: false,
+            schema: { type: "string", pattern: "^\\d+(\\.\\d+)?$" },
+            description:
+              "Only include wallets whose total reserve exposure is greater than or equal to this " +
+              "amount, expressed as a decimal string in the native asset (XLM).",
+            example: "1.5",
+          },
+        ],
+        responses: {
+          "200": {
+            description: "Sponsor reserve exposure report",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/SponsorReserveExposureReport" },
+              },
+            },
+          },
+          "400": {
+            description:
+              "Invalid query parameter (malformed wallet address, non-numeric minExposure, " +
+              "or out-of-range pagination values)",
+          },
+          "401": { description: "Missing or invalid tenant API key" },
+          "403": { description: "Caller is not an admin" },
+          "429": { $ref: "#/components/responses/QuotaExceeded" },
+          "502": {
+            description:
+              "Upstream Stellar network (Horizon) request failed; no partial report is returned",
+          },
+          "503": {
+            description: "Sponsor account is not configured on this server",
+          },
+        },
+      },
+    },
     "/wallets": {
       get: {
         summary: "List Registered Wallets",
@@ -1094,274 +1172,4 @@ export const openApiSpec = {
           "Returns the immutable version history for a policy, including the author and timestamp of each change.",
         parameters: [
           {
-            name: "id",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            description: "Policy ID.",
-          },
-        ],
-        responses: {
-          "200": {
-            description: "Policy version history",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "array",
-                  items: { $ref: "#/components/schemas/PolicyVersion" },
-                },
-              },
-            },
-          },
-          "401": { description: "Missing or invalid tenant API key" },
-          "404": { description: "Policy not found" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-        },
-      },
-    },
-    "/policy/{id}/rollback": {
-      post: {
-        summary: "Rollback Policy to Version",
-        description:
-          "Rolls back a policy to a previously stored immutable version. The rollback itself creates a new version.",
-        parameters: [
-          {
-            name: "id",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            description: "Policy ID.",
-          },
-        ],
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                properties: {
-                  version: {
-                    type: "integer",
-                    description: "Version number to roll back to.",
-                    example: 2,
-                  },
-                },
-                required: ["version"],
-              },
-            },
-          },
-        },
-        responses: {
-          "200": {
-            description: "Policy rolled back successfully",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/Policy" },
-              },
-            },
-          },
-          "400": { description: "Invalid request validation error" },
-          "401": { description: "Missing or invalid tenant API key" },
-          "404": { description: "Policy or version not found" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-        },
-      },
-    },
-    "/webhooks": {
-      get: {
-        summary: "List Webhooks",
-        description: "Returns all registered webhook configurations (secrets omitted).",
-        responses: {
-          "200": {
-            description: "List of registered webhooks",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "array",
-                  items: { $ref: "#/components/schemas/WebhookConfig" },
-                },
-              },
-            },
-          },
-          "401": { description: "Missing or invalid tenant API key" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-        },
-      },
-      post: {
-        summary: "Register Webhook",
-        description: "Registers a new webhook endpoint to receive Lumen event notifications.",
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: { $ref: "#/components/schemas/WebhookRequest" },
-            },
-          },
-        },
-        responses: {
-          "201": {
-            description: "Webhook registered successfully",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/WebhookConfig" },
-              },
-            },
-          },
-          "400": { description: "Invalid webhook configuration" },
-          "401": { description: "Missing or invalid tenant API key" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-        },
-      },
-    },
-    "/webhooks/{id}": {
-      delete: {
-        summary: "Delete Webhook",
-        description: "Unregisters a webhook by its ID.",
-        parameters: [
-          {
-            name: "id",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            description: "Webhook ID.",
-          },
-        ],
-        responses: {
-          "204": { description: "Webhook deleted" },
-          "401": { description: "Missing or invalid tenant API key" },
-          "404": { description: "Webhook not found" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-        },
-      },
-      patch: {
-        summary: "Update Webhook",
-        description:
-          "Partially updates a webhook — toggle enabled state or change the subscribed event list. " +
-          "At least one field must be provided. The webhook ID and secret cannot be changed.",
-        parameters: [
-          {
-            name: "id",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            description: "Webhook ID.",
-          },
-        ],
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                properties: {
-                  url: {
-                    type: "string",
-                    format: "uri",
-                    description: "New destination URL.",
-                    example: "https://example.com/webhook",
-                  },
-                  events: {
-                    type: "array",
-                    items: { type: "string" },
-                    description: "Replacement event subscription list.",
-                    example: ["transaction.cosigned", "wallet.created"],
-                  },
-                  enabled: {
-                    type: "boolean",
-                    description: "Set to false to pause delivery without deleting the webhook.",
-                    example: false,
-                  },
-                },
-                minProperties: 1,
-              },
-            },
-          },
-        },
-        responses: {
-          "200": {
-            description: "Webhook updated successfully",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/WebhookConfig" },
-              },
-            },
-          },
-          "400": { description: "Invalid patch payload" },
-          "401": { description: "Missing or invalid tenant API key" },
-          "404": { description: "Webhook not found" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-        },
-      },
-    },
-    "/webhooks/{id}/test": {
-      post: {
-        summary: "Send Test Webhook",
-        description:
-          "Dispatches a synthetic `test.ping` event to the registered webhook URL. " +
-          "Useful for verifying endpoint reachability and signature validation without " +
-          "triggering real on-chain activity.",
-        parameters: [
-          {
-            name: "id",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            description: "Webhook ID.",
-          },
-        ],
-        responses: {
-          "200": {
-            description: "Test delivery attempted",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    success: {
-                      type: "boolean",
-                      description: "Whether the remote server returned a 2xx response.",
-                      example: true,
-                    },
-                    statusCode: {
-                      type: "integer",
-                      nullable: true,
-                      description: "HTTP status code returned by the remote server.",
-                      example: 200,
-                    },
-                    attempts: {
-                      type: "integer",
-                      description: "Always 1 for test deliveries.",
-                      example: 1,
-                    },
-                    responseTimeMs: {
-                      type: "integer",
-                      description: "Round-trip time in milliseconds.",
-                      example: 142,
-                    },
-                  },
-                  required: ["success", "statusCode", "attempts", "responseTimeMs"],
-                },
-              },
-            },
-          },
-          "401": { description: "Missing or invalid tenant API key" },
-          "404": { description: "Webhook not found" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-        },
-      },
-    },
-    "/webhooks/{id}/deliveries": {
-      get: {
-        summary: "List Webhook Deliveries",
-        description:
-          "Returns the delivery history for a webhook, including pending retries and deliveries routed to the dead-letter queue (DLQ).",
-        parameters: [
-          {
-            name: "id",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            description: "Webhook ID.",
-          },
-          {
-            name:
+            name: "

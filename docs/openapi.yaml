@@ -934,6 +934,56 @@ paths:
           description: Insufficient permissions
         '404':
           description: Dead-letter entry not found
+  /sponsor/reserves/exposure:
+    get:
+      summary: Get Sponsor Reserve Exposure Report
+      description: >
+        Returns the sponsor account's reserve exposure aggregated per wallet.
+        Each entry reports the total XLM reserved (fee-bump sponsorship plus
+        reserve requirements) attributed to a wallet, along with the number of
+        sponsored transactions and the most recent sponsorship timestamp.
+        Requires admin authentication; unauthenticated callers receive 401 and
+        callers without admin permissions receive 403.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+          description: Maximum number of wallet exposure entries to return.
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+          description: Number of wallet exposure entries to skip for pagination.
+        - name: wallet
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Restrict the report to a single wallet address.
+          example: GAD7654...
+      responses:
+        '200':
+          description: Sponsor reserve exposure report
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SponsorReserveExposureReport'
+        '400':
+          description: Invalid query parameter (e.g. malformed wallet address or out-of-range pagination)
+        '401':
+          description: Missing or invalid admin credentials
+        '403':
+          description: Authenticated but not authorized for sponsor reserve reports
   /webhooks/{id}/test:
     post:
       summary: Send Test Webhook
@@ -1053,6 +1103,64 @@ components:
         - merkleRoot
         - entryCount
         - generatedAt
+    SponsorReserveExposureReport:
+      type: object
+      description: >
+        Aggregated sponsor reserve exposure per wallet. Amounts are reported as
+        decimal strings in XLM to avoid floating-point precision loss.
+      properties:
+        sponsorAddress:
+          type: string
+          description: Stellar public key address of the sponsor account.
+          example: GAD7654...
+        generatedAt:
+          type: string
+          format: date-time
+          description: Timestamp at which the report was generated.
+          example: "2024-05-01T12:34:56.000Z"
+        totalExposureXlm:
+          type: string
+          description: Total reserve exposure across all returned wallets, in XLM.
+          example: "1250.0000000"
+        entries:
+          type: array
+          description: Per-wallet exposure entries, ordered by exposure descending.
+          items:
+            type: object
+            properties:
+              walletAddress:
+                type: string
+                description: Stellar public key address of the wallet.
+                example: GCB2...
+              exposureXlm:
+                type: string
+                description: Total reserve exposure attributed to this wallet, in XLM.
+                example: "250.0000000"
+              sponsoredTransactions:
+                type: integer
+                description: Number of transactions sponsored for this wallet.
+                example: 12
+              lastSponsoredAt:
+                type: string
+                format: date-time
+                nullable: true
+                description: Timestamp of the most recent sponsorship, or null if none.
+                example: "2024-05-01T12:34:56.000Z"
+            required:
+              - walletAddress
+              - exposureXlm
+              - sponsoredTransactions
+              - lastSponsoredAt
+        total:
+          type: integer
+          description: Total number of wallets with reserve exposure (before pagination).
+          example: 10
+      required:
+        - sponsorAddress
+        - generatedAt
+        - totalExposureXlm
+        - entries
+        - total
     WalletAnalytics:
       type: object
       properties:

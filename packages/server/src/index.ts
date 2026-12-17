@@ -16,9 +16,13 @@ export {
 export { SponsorRefillService, type SponsorRefillOpts } from "./fee-sponsor/refill.js";
 export {
   SponsorReserveService,
+  SponsorReserveExposureError,
   type SponsorReserveOpts,
   type SponsorReserveReport,
   type WalletReserveEntry,
+  type SponsorReserveExposureReport,
+  type SponsorReserveExposureEntry,
+  type SponsorReserveExposureOpts,
 } from "./fee-sponsor/reserves.js";
 export {
   WebhookDispatcher,

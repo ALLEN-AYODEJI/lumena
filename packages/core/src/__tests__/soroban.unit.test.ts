@@ -1,8 +1,9 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { Keypair, xdr } from "@stellar/stellar-sdk";
 import { StellarClient } from "../stellar/client.js";
 import { toScVal, fromScVal, sc } from "../soroban/scval.js";
 import { ContractClient } from "../soroban/client.js";
+import { StellarRpcClient } from "../stellar/rpc-client.js";
 
 describe("Soroban ScVal Conversion & ContractClient Unit Tests", () => {
   const contractId = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
@@ -225,6 +226,182 @@ describe("Soroban ScVal Conversion & ContractClient Unit Tests", () => {
       expect(sim.minResourceFee).toBe("1000");
       expect(sim.cpuInstructions).toBe(15000);
       expect(sim.memoryBytes).toBe(4096);
+    });
+  });
+
+  describe("StellarRpcClient", () => {
+    const rpcUrl = "https://soroban-testnet.stellar.org";
+    const fetchMock = vi.fn();
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      fetchMock.mockReset();
+    });
+
+    const stubFetch = () => {
+      vi.stubGlobal("fetch", fetchMock);
+    };
+
+    const jsonResponse = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+
+    it("uses the provided URL and defaults to the network's RPC URL", () => {
+      const explicit = new StellarRpcClient({ url: rpcUrl });
+      expect(explicit.url).toBe(rpcUrl);
+
+      const fromNetwork = new StellarRpcClient({ network: "testnet" });
+      expect(fromNetwork.url).toBe("https://soroban-testnet.stellar.org");
+
+      const fromLocal = new StellarRpcClient({ network: "local" });
+      expect(fromLocal.url).toBe("http://localhost:8000/soroban/rpc");
+    });
+
+    it("rejects invalid configuration input", () => {
+      expect(() => new StellarRpcClient({ url: "" })).toThrow();
+      expect(() => new StellarRpcClient({ url: "not-a-url" })).toThrow();
+      expect(() => new StellarRpcClient({ url: "ftp://example.com" })).toThrow();
+      expect(() => new StellarRpcClient({ url: rpcUrl, timeoutMs: 0 })).toThrow();
+      expect(() => new StellarRpcClient({ url: rpcUrl, timeoutMs: -1 })).toThrow();
+    });
+
+    it("sends a JSON-RPC request and returns the result", async () => {
+      stubFetch();
+      fetchMock.mockResolvedValue(
+        jsonResponse({ jsonrpc: "2.0", id: 1, result: { latestLedger: 42 } }),
+      );
+
+      const rpc = new StellarRpcClient({ url: rpcUrl });
+      const result = await rpc.request<{ latestLedger: number }>("getLatestLedger");
+
+      expect(result).toEqual({ latestLedger: 42 });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [calledUrl, init] = fetchMock.mock.calls[0];
+      expect(calledUrl).toBe(rpcUrl);
+      expect(init.method).toBe("POST");
+      expect(init.headers["content-type"]).toBe("application/json");
+      const payload = JSON.parse(init.body);
+      expect(payload.jsonrpc).toBe("2.0");
+      expect(payload.method).toBe("getLatestLedger");
+      expect(payload.params).toEqual([]);
+    });
+
+    it("passes params through to the RPC endpoint", async () => {
+      stubFetch();
+      fetchMock.mockResolvedValue(
+        jsonResponse({ jsonrpc: "2.0", id: 1, result: { sequence: 7 } }),
+      );
+
+      const rpc = new StellarRpcClient({ url: rpcUrl });
+      await rpc.request("getLedger", { sequence: 7 });
+
+      const payload = JSON.parse(fetchMock.mock.calls[0][1].body);
+      expect(payload.params).toEqual({ sequence: 7 });
+    });
+
+    it("rejects invalid request input", async () => {
+      const rpc = new StellarRpcClient({ url: rpcUrl });
+      await expect(rpc.request("")).rejects.toThrow();
+      await expect(rpc.request("   ")).rejects.toThrow();
+      await expect(rpc.request("getLedger", undefined, { retries: -1 })).rejects.toThrow();
+    });
+
+    it("surfaces JSON-RPC errors from the server", async () => {
+      stubFetch();
+      fetchMock.mockResolvedValue(
+        jsonResponse({
+          jsonrpc: "2.0",
+          id: 1,
+          error: { code: -32601, message: "Method not found" },
+        }),
+      );
+
+      const rpc = new StellarRpcClient({ url: rpcUrl });
+      await expect(rpc.request("unknownMethod")).rejects.toThrow(/Method not found/);
+    });
+
+    it("surfaces HTTP error responses", async () => {
+      stubFetch();
+      fetchMock.mockResolvedValue(
+        new Response("upstream unavailable", { status: 503 }),
+      );
+
+      const rpc = new StellarRpcClient({ url: rpcUrl, retries: 0 });
+      await expect(rpc.request("getLatestLedger")).rejects.toThrow(/503/);
+    });
+
+    it("surfaces transport failures", async () => {
+      stubFetch();
+      fetchMock.mockRejectedValue(new TypeError("fetch failed"));
+
+      const rpc = new StellarRpcClient({ url: rpcUrl, retries: 0 });
+      await expect(rpc.request("getLatestLedger")).rejects.toThrow(/fetch failed/);
+    });
+
+    it("retries transient failures up to the configured limit", async () => {
+      stubFetch();
+      fetchMock
+        .mockRejectedValueOnce(new TypeError("fetch failed"))
+        .mockResolvedValueOnce(
+          jsonResponse({ jsonrpc: "2.0", id: 1, result: { ok: true } }),
+        );
+
+      const rpc = new StellarRpcClient({ url: rpcUrl, retries: 1, retryDelayMs: 0 });
+      const result = await rpc.request<{ ok: boolean }>("getLatestLedger");
+
+      expect(result).toEqual({ ok: true });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("gives up after exhausting retries", async () => {
+      stubFetch();
+      fetchMock.mockRejectedValue(new TypeError("fetch failed"));
+
+      const rpc = new StellarRpcClient({ url: rpcUrl, retries: 2, retryDelayMs: 0 });
+      await expect(rpc.request("getLatestLedger")).rejects.toThrow(/fetch failed/);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+
+    it("aborts requests that exceed the timeout", async () => {
+      stubFetch();
+      fetchMock.mockImplementation(
+        (_url: string, init: RequestInit) =>
+          new Promise((_resolve, reject) => {
+            init.signal?.addEventListener("abort", () => {
+              reject(new DOMException("The operation was aborted.", "AbortError"));
+            });
+          }),
+      );
+
+      const rpc = new StellarRpcClient({
+        url: rpcUrl,
+        timeoutMs: 10,
+        retries: 0,
+      });
+      await expect(rpc.request("getLatestLedger")).rejects.toThrow(/abort/i);
+    });
+
+    it("rejects malformed JSON responses", async () => {
+      stubFetch();
+      fetchMock.mockResolvedValue(
+        new Response("not json", {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+
+      const rpc = new StellarRpcClient({ url: rpcUrl, retries: 0 });
+      await expect(rpc.request("getLatestLedger")).rejects.toThrow();
+    });
+
+    it("rejects responses missing both result and error", async () => {
+      stubFetch();
+      fetchMock.mockResolvedValue(jsonResponse({ jsonrpc: "2.0", id: 1 }));
+
+      const rpc = new StellarRpcClient({ url: rpcUrl, retries: 0 });
+      await expect(rpc.request("getLatestLedger")).rejects.toThrow();
     });
   });
 });

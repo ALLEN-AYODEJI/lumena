@@ -15,7 +15,14 @@ import {
   type AssetFlags,
   type PasskeyRegistrationOpts,
 } from "@lumen/core";
-import type { StellarNetwork, ContractSimulationResult, ScValInput } from "@lumen/types";
+import type {
+  StellarNetwork,
+  ContractSimulationResult,
+  ScValInput,
+  TransactionStatus,
+  TransactionTrackingResult,
+  TrackTransactionOpts,
+} from "@lumen/types";
 
 export { TESTNET, PUBLIC, FUTURENET, LOCAL, resolveNetwork };
 export type { NetworkConfig } from "@lumen/core";
@@ -523,6 +530,67 @@ export class LumenClient {
   async post<T>(path: string, body?: unknown): Promise<T> {
     return this.request<T>("POST", path, body);
   }
+
+  /**
+   * Submits a signed transaction and tracks it from pending to a final state.
+   *
+   * Behavior:
+   * - The transaction is submitted via Soroban RPC (`sendTransaction`).
+   * - The returned hash is polled via `getTransaction` until a final status
+   *   (`SUCCESS` or `FAILED`) is observed, or until `timeoutMs` elapses.
+   * - If the transaction is rejected at submission time, the promise rejects
+   *   with an `Error` describing the rejection.
+   * - If the timeout elapses before a final state is reached, the promise
+   *   resolves with `status: "NOT_FOUND"` and `final: false` so callers can
+   *   decide whether to keep polling.
+   *
+   * @param signedXdr - base64-encoded signed transaction envelope
+   * @param opts      - polling options (`timeoutMs`, `pollIntervalMs`, `signal`)
+   */
+  async submitAndTrackTransaction(
+    signedXdr: string,
+    opts: TrackTransactionOpts = {},
+  ): Promise<TransactionTrackingResult> {
+    const timeoutMs = opts.timeoutMs ?? 60_000;
+    const pollIntervalMs = opts.pollIntervalMs ?? 1_000;
+    const deadline = Date.now() + timeoutMs;
+
+    const sendResult = await this.client.rpc.sendTransaction(
+      TransactionBuilder.fromXDR(signedXdr, this.client.networkPassphrase) as any,
+    );
+
+    if (sendResult.status === "ERROR") {
+      throw new Error(
+        `Transaction submission failed: ${sendResult.errorResult?.toXDR("base64") ?? "unknown error"}`,
+      );
+    }
+
+    const hash = sendResult.hash;
+    let status: TransactionStatus = "PENDING";
+
+    while (Date.now() < deadline) {
+      if (opts.signal?.aborted) {
+        throw new Error("Transaction tracking aborted");
+      }
+
+      const txResult = await this.client.rpc.getTransaction(hash);
+      status = txResult.status as TransactionStatus;
+
+      if (status === "SUCCESS" || status === "FAILED") {
+        return {
+          hash,
+          status,
+          final: true,
+          ledger: txResult.ledger,
+          resultXdr: txResult.resultXdr?.toXDR("base64"),
+        };
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+    }
+
+    return { hash, status, final: false };
+  }
 }
 
 export async function createWalletWithPasskey(
@@ -537,4 +605,12 @@ export async function signWithPasskey(
   opts: { credentialId?: string; transactionXdr: string; username?: string },
 ): Promise<{ signedXdr: string; publicKey: string }> {
   return client.signWithPasskey(opts);
+}
+
+export async function submitAndTrackTransaction(
+  client: LumenClient,
+  signedXdr: string,
+  opts?: TrackTransactionOpts,
+): Promise<TransactionTrackingResult> {
+  return client.submitAndTrackTransaction(signedXdr, opts);
 }
