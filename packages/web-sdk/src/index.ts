@@ -2,6 +2,18 @@ export { LumenClient, createSessionKey } from "./client.js";
 export { LumenApiError, LumenTimeoutError } from "./errors.js";
 export { subscribe, LumenWebSocketClient } from "./websocket.js";
 export type { KeypairWalletResult, LumenClientOpts, SessionKeyInfo } from "./client.js";
+export {
+  trackTransaction,
+  waitForTransaction,
+  TransactionTracker,
+  TransactionTrackingError,
+} from "./transaction-tracking.js";
+export type {
+  TransactionStatus,
+  TransactionTrackingState,
+  TransactionTrackingOpts,
+  TransactionTrackingResult,
+} from "./transaction-tracking.js";
 
 /**
  * Platform-agnostic crypto adapter. Prefers Web Crypto (`crypto.subtle`) and

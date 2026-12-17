@@ -217,6 +217,22 @@ export {
   type OperationDirection,
 } from "./stellar/operation-history.js";
 export {
+  HorizonFailoverClient,
+  type HorizonFailoverOptions,
+  type HorizonEndpoint,
+  type EndpointHealth,
+} from "./stellar/horizon-failover.js";
+export {
+  StellarRpcClient,
+  type StellarRpcClientOptions,
+} from "./stellar/rpc-client.js";
+export {
+  TransactionSubmissionTracker,
+  type TransactionSubmissionStatus,
+  type TransactionSubmissionState,
+  type TrackSubmissionOpts,
+} from "./stellar/submission-tracker.js";
+export {
   LumenError,
   PolicyDeniedError,
   NetworkError,

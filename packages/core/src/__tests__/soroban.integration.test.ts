@@ -15,6 +15,7 @@ import {
 } from "@stellar/stellar-sdk";
 import type { ScValInput } from "@lumen/types";
 import { StellarClient } from "../stellar/client.js";
+import { StellarRpcClient } from "../stellar/rpc.js";
 import { ContractClient } from "../soroban/client.js";
 import { sc } from "../soroban/scval.js";
 
@@ -189,4 +190,43 @@ describeContracts("Soroban helpers against deployed contracts", () => {
     expect(threshold.successful).toBe(true);
     expect(threshold.returnValue).toBe(1);
   }, 120_000);
+});
+
+describeContracts("Stellar RPC client against a local RPC endpoint", () => {
+  const rpcClient = new StellarRpcClient({ url: RPC_URL });
+
+  it("reports a healthy RPC endpoint", async () => {
+    const health = await rpcClient.getHealth();
+    expect(health.status).toBe("healthy");
+  }, 30_000);
+
+  it("returns the network passphrase and latest ledger", async () => {
+    const passphrase = await rpcClient.getNetwork();
+    expect(passphrase).toBe(client.networkPassphrase);
+
+    const latest = await rpcClient.getLatestLedger();
+    expect(latest.sequence).toBeGreaterThan(0);
+  }, 30_000);
+
+  it("loads the deployer account through the RPC client", async () => {
+    const account = await rpcClient.getAccount(deployer.publicKey());
+    expect(account.accountId()).toBe(deployer.publicKey());
+    expect(account.sequenceNumber()).toBeTruthy();
+  }, 30_000);
+
+  it("simulates a contract invocation and returns a successful result", async () => {
+    const simulation = await rpcClient.simulateTransaction(
+      await contracts.buildTransaction({
+        sourceAddress: deployer.publicKey(),
+        invocation: { contractId: paymasterId, method: "owner", args: [] },
+      }),
+    );
+    expect(simulation.successful).toBe(true);
+    expect(simulation.returnValue).toBe(deployer.publicKey());
+  }, 60_000);
+
+  it("surfaces a typed error for an unknown transaction hash", async () => {
+    const missingHash = "0".repeat(64);
+    await expect(rpcClient.getTransaction(missingHash)).rejects.toThrow();
+  }, 30_000);
 });

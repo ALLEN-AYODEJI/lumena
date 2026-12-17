@@ -16,6 +16,7 @@ sync with it (its `openapi` and `info.version` fields are checked by
 | `0.1.0` | Initial | Added | Initial API: `/health`, `/cosign`, `/fee-bump`, `/fee-bump/submit`, `/wallets`, `/wallet/create`, `/wallet/{address}/transactions`, `/wallet/{address}/analytics`, `/wallet/{address}/balance`, `/policy`, `/policy/{walletId}`, `/webhooks`, `/webhooks/{id}`, `/webhooks/{id}/test`. |
 | `0.1.0` | Initial | Added | TypeDoc-generated API reference for the `@lumen/core` public exports, including `StellarClient` options (networks, timeouts, sponsor, signer). Built in CI and published alongside the package docs. |
 | `0.1.0` | Initial | Changed | `@lumen/core` now ships a dual ESM/CJS build with matching type declarations for both module systems. |
+| `0.1.0` | Unreleased | Added | Sponsor reserve exposure report by wallet: `GET /wallet/{address}/sponsor-reserve-exposure` returns the sponsor's reserve exposure attributable to a wallet (sponsored reserves, sponsored account count, and remaining sponsor reserve headroom). Non-breaking addition; returns `404` when the wallet is unknown and `400` for an invalid Stellar address. |
 
 ## How entries are generated
 

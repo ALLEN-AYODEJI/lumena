@@ -268,3 +268,257 @@ export interface RentEstimate {
   /** Address expected to pay for the extension. */
   payer?: string;
 }
+
+/**
+ * Configuration for a {@link StellarRpcClient}.
+ *
+ * All fields are optional; sensible defaults are applied by the client
+ * implementation. `url` must point at a Stellar RPC (Soroban RPC) endpoint.
+ *
+ * @example
+ * ```ts
+ * const config: StellarRpcConfig = {
+ *   url: "https://soroban-testnet.stellar.org",
+ *   timeoutMs: 10_000,
+ *   retries: 2,
+ * };
+ * ```
+ */
+export interface StellarRpcConfig {
+  /** Base URL of the Stellar RPC endpoint. */
+  url: string;
+  /** Request timeout in milliseconds. Defaults to the client's built-in value. */
+  timeoutMs?: number;
+  /** Number of retry attempts for transient failures. Defaults to `0`. */
+  retries?: number;
+  /** Optional custom headers sent with every request (e.g. auth tokens). */
+  headers?: Record<string, string>;
+  /** Optional passphrase of the target network, used for validation. */
+  networkPassphrase?: string;
+}
+
+/**
+ * Error categories surfaced by {@link StellarRpcClient}.
+ *
+ * - `network`: transport failure, timeout, or unreachable endpoint.
+ * - `http`: non-2xx HTTP response from the RPC server.
+ * - `rpc`: JSON-RPC error object returned by the RPC server.
+ * - `invalid-input`: request failed client-side validation.
+ * - `parse`: response could not be decoded into the expected shape.
+ */
+export type StellarRpcErrorCode =
+  | "network"
+  | "http"
+  | "rpc"
+  | "invalid-input"
+  | "parse";
+
+/**
+ * Structured error thrown by {@link StellarRpcClient} operations.
+ *
+ * @example
+ * ```ts
+ * try {
+ *   await client.getHealth();
+ * } catch (err) {
+ *   if (err instanceof StellarRpcError && err.code === "network") {
+ *     // retry later
+ *   }
+ * }
+ * ```
+ */
+export interface StellarRpcError extends Error {
+  /** Machine-readable error category. */
+  code: StellarRpcErrorCode;
+  /** HTTP status code, when the failure originated from an HTTP response. */
+  status?: number;
+  /** JSON-RPC error code, when the failure originated from an RPC error object. */
+  rpcCode?: number;
+  /** Underlying cause, if available. */
+  cause?: unknown;
+}
+
+/**
+ * Health status returned by the Stellar RPC `getHealth` method.
+ */
+export interface StellarRpcHealth {
+  /** Overall health status reported by the node (e.g. `"healthy"`). */
+  status: string;
+  /** Latest ledger sequence known to the node, if reported. */
+  latestLedger?: number;
+  /** Oldest ledger sequence retained by the node, if reported. */
+  oldestLedger?: number;
+  /** Ledger close time in seconds since the epoch, if reported. */
+  ledgerCloseTime?: number;
+}
+
+/**
+ * Network metadata returned by the Stellar RPC `getNetwork` method.
+ */
+export interface StellarRpcNetwork {
+  /** Network passphrase of the RPC node. */
+  passphrase: string;
+  /** Friendbot URL for the network, if available. */
+  friendbotUrl?: string;
+  /** Protocol version supported by the node. */
+  protocolVersion?: number;
+}
+
+/**
+ * Request payload for the Stellar RPC `getLatestLedger` method.
+ */
+export interface GetLatestLedgerRequest {
+  /** Optional request identifier. */
+  id?: string | number;
+}
+
+/**
+ * Response payload for the Stellar RPC `getLatestLedger` method.
+ */
+export interface GetLatestLedgerResponse {
+  /** Latest ledger sequence known to the node. */
+  sequence: number;
+  /** Ledger close time in seconds since the epoch. */
+  closeTime?: number;
+  /** Protocol version of the latest ledger. */
+  protocolVersion?: number;
+  /** Base fee in stroops for the latest ledger. */
+  baseFeeInStroops?: number;
+  /** Base reserve in stroops for the latest ledger. */
+  baseReserveInStroops?: number;
+}
+
+/**
+ * Request payload for the Stellar RPC `getLedgerEntries` method.
+ */
+export interface GetLedgerEntriesRequest {
+  /** Base64-encoded XDR ledger keys to fetch. */
+  keys: string[];
+}
+
+/**
+ * A single ledger entry returned by `getLedgerEntries`.
+ */
+export interface LedgerEntryResult {
+  /** Base64-encoded XDR ledger key. */
+  key: string;
+  /** Base64-encoded XDR ledger entry data. */
+  xdr: string;
+  /** Ledger sequence at which the entry was last modified. */
+  lastModifiedLedgerSeq?: number;
+  /** Ledger sequence at which the entry expires, if applicable. */
+  liveUntilLedgerSeq?: number;
+}
+
+/**
+ * Response payload for the Stellar RPC `getLedgerEntries` method.
+ */
+export interface GetLedgerEntriesResponse {
+  /** Ledger entries found for the requested keys. */
+  entries: LedgerEntryResult[];
+  /** Latest ledger sequence known to the node at query time. */
+  latestLedger: number;
+}
+
+/**
+ * Request payload for the Stellar RPC `simulateTransaction` method.
+ */
+export interface SimulateTransactionRequest {
+  /** Base64-encoded XDR transaction envelope to simulate. */
+  transaction: string;
+  /** Whether to include resource footprint diagnostics. Defaults to `false`. */
+  includeFootprint?: boolean;
+}
+
+/**
+ * Response payload for the Stellar RPC `simulateTransaction` method.
+ */
+export interface SimulateTransactionResponse {
+  /** Latest ledger sequence known to the node at simulation time. */
+  latestLedger: number;
+  /** Minimum resource fee in stroops, if the simulation succeeded. */
+  minResourceFee?: string;
+  /** Base64-encoded XDR results for the simulated operations. */
+  results?: string[];
+  /** Error message when the simulation failed. */
+  error?: string;
+  /** Resource footprint touched by the simulation, if requested. */
+  footprint?: SimulationFootprint;
+}
+
+/**
+ * Request payload for the Stellar RPC `sendTransaction` method.
+ */
+export interface SendTransactionRequest {
+  /** Base64-encoded XDR signed transaction envelope to submit. */
+  transaction: string;
+}
+
+/**
+ * Response payload for the Stellar RPC `sendTransaction` method.
+ */
+export interface SendTransactionResponse {
+  /** Transaction hash (hex-encoded). */
+  hash: string;
+  /** Submission status (e.g. `"PENDING"`, `"DUPLICATE"`, `"ERROR"`). */
+  status: string;
+  /** Latest ledger sequence known to the node at submission time. */
+  latestLedger?: number;
+  /** Error result XDR when `status` is `"ERROR"`. */
+  errorResultXdr?: string;
+}
+
+/**
+ * Request payload for the Stellar RPC `getTransaction` method.
+ */
+export interface GetTransactionRequest {
+  /** Transaction hash (hex-encoded) to look up. */
+  hash: string;
+}
+
+/**
+ * Response payload for the Stellar RPC `getTransaction` method.
+ */
+export interface GetTransactionResponse {
+  /** Transaction status (e.g. `"SUCCESS"`, `"FAILED"`, `"NOT_FOUND"`). */
+  status: string;
+  /** Latest ledger sequence known to the node at query time. */
+  latestLedger: number;
+  /** Ledger sequence in which the transaction was included, if any. */
+  ledger?: number;
+  /** Base64-encoded XDR result when the transaction was included. */
+  resultXdr?: string;
+  /** Base64-encoded XDR result metadata when the transaction was included. */
+  resultMetaXdr?: string;
+}
+
+/**
+ * Typed client for the Stellar RPC (Soroban RPC) JSON-RPC API.
+ *
+ * Implementations must validate inputs before issuing requests and surface
+ * failures as {@link StellarRpcError} instances.
+ *
+ * @example
+ * ```ts
+ * const client: StellarRpcClient = createStellarRpcClient({
+ *   url: "https://soroban-testnet.stellar.org",
+ * });
+ * const health = await client.getHealth();
+ * ```
+ */
+export interface StellarRpcClient {
+  /** Returns the health status of the RPC node. */
+  getHealth(): Promise<StellarRpcHealth>;
+  /** Returns network metadata for the RPC node. */
+  getNetwork(): Promise<StellarRpcNetwork>;
+  /** Returns information about the latest ledger. */
+  getLatestLedger(request?: GetLatestLedgerRequest): Promise<GetLatestLedgerResponse>;
+  /** Fetches ledger entries for the given base64-encoded XDR keys. */
+  getLedgerEntries(request: GetLedgerEntriesRequest): Promise<GetLedgerEntriesResponse>;
+  /** Simulates a transaction without submitting it. */
+  simulateTransaction(request: SimulateTransactionRequest): Promise<SimulateTransactionResponse>;
+  /** Submits a signed transaction to the network. */
+  sendTransaction(request: SendTransactionRequest): Promise<SendTransactionResponse>;
+  /** Looks up the status of a previously submitted transaction. */
+  getTransaction(request: GetTransactionRequest): Promise<GetTransactionResponse>;
+}
