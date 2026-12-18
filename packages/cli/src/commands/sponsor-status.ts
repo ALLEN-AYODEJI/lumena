@@ -14,6 +14,19 @@ interface ExposureReport {
   currency?: string;
 }
 
+interface SponsorStatusData {
+  balance: number;
+  currency?: string;
+  active?: boolean;
+  network?: string;
+  workload?: string;
+  sponsorAccount?: string;
+  reconciled?: boolean;
+  reconciliationStatus?: string;
+  lastReconciledAt?: string;
+  [key: string]: unknown;
+}
+
 function parseWallets(value: string | undefined): string[] | undefined {
   if (value === undefined) return undefined;
   const wallets = value
@@ -42,14 +55,35 @@ export function createSponsorStatusCommands(
     .command("status")
     .description("Show sponsor balance and runway")
     .option("-s, --server <url>", "Lumen server URL", defaultServerUrl)
+    .option("-n, --network <network>", "Network to select the sponsor account for")
+    .option("-w, --workload <workload>", "Workload to select the sponsor account for")
     .action(async (options) => {
-      const res = await fetch(`${options.server}/sponsor/status`);
+      const params = new URLSearchParams();
+      const network = typeof options.network === "string" ? options.network.trim() : "";
+      const workload = typeof options.workload === "string" ? options.workload.trim() : "";
+      if (network.length > 0) params.set("network", network);
+      if (workload.length > 0) params.set("workload", workload);
+      const query = params.toString();
+      const url = `${options.server}/sponsor/status${query ? `?${query}` : ""}`;
+
+      const res = await fetch(url);
       if (!res.ok) process.exit(1);
-      const data = await res.json();
+      const data = (await res.json()) as SponsorStatusData;
       if (isJsonOutput()) {
         console.log(JSON.stringify(data, null, 2));
       } else {
-        console.table([{ balance: data.balance, currency: data.currency ?? "XLM", active: data.active }]);
+        const row: Record<string, unknown> = {
+          balance: data.balance,
+          currency: data.currency ?? "XLM",
+          active: data.active,
+        };
+        if (data.network !== undefined) row.network = data.network;
+        if (data.workload !== undefined) row.workload = data.workload;
+        if (data.sponsorAccount !== undefined) row.sponsorAccount = data.sponsorAccount;
+        if (data.reconciled !== undefined) row.reconciled = data.reconciled;
+        if (data.reconciliationStatus !== undefined) row.reconciliationStatus = data.reconciliationStatus;
+        if (data.lastReconciledAt !== undefined) row.lastReconciledAt = data.lastReconciledAt;
+        console.table([row]);
       }
     });
 

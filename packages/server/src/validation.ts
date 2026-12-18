@@ -685,3 +685,222 @@ export function reloadConfig(env: NodeJS.ProcessEnv = process.env): ConfigResult
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
+
+/* -------------------------------------------------------------------------- */
+/* Sponsor accounts, top-ups, reconciliation and withdrawals                   */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Maximum length of a sponsor idempotency key. Keys are opaque client-supplied
+ * strings (typically UUIDs) used to deduplicate sponsor top-up submissions.
+ */
+export const SPONSOR_IDEMPOTENCY_KEY_MAX_LENGTH = 128;
+
+/**
+ * Maximum length of a sponsor workload identifier (e.g. "payments-api").
+ */
+export const SPONSOR_WORKLOAD_MAX_LENGTH = 64;
+
+/**
+ * Maximum length of a sponsor account label.
+ */
+export const SPONSOR_LABEL_MAX_LENGTH = 128;
+
+/**
+ * Maximum number of approver public keys accepted on a withdrawal request.
+ */
+export const SPONSOR_WITHDRAWAL_MAX_APPROVERS = 20;
+
+/**
+ * Maximum number of entries returned by a sponsor reconciliation query.
+ */
+export const SPONSOR_RECONCILIATION_DEFAULT_LIMIT = 100;
+export const SPONSOR_RECONCILIATION_MAX_LIMIT = 1000;
+
+/**
+ * Decimal amount string (non-negative, no exponent notation). Amounts are
+ * expressed in the asset's display units and validated against the asset's
+ * precision by the service layer.
+ */
+const DecimalAmountSchema = z
+  .string()
+  .regex(/^[0-9]+(?:\.[0-9]+)?$/, "amount must be a decimal string");
+
+/**
+ * Positive decimal amount string (strictly greater than zero).
+ */
+const PositiveDecimalAmountSchema = DecimalAmountSchema.refine(
+  (val) => Number(val) > 0,
+  { message: "amount must be greater than zero" },
+);
+
+const StellarPublicKeySchema = z
+  .string()
+  .refine((val) => StrKey.isValidEd25519PublicKey(val), {
+    message: "must be a valid Stellar public key",
+  });
+
+const SponsorNetworkSchema = z.enum(
+  Object.keys(STELLAR_NETWORKS) as [StellarNetwork, ...StellarNetwork[]],
+  { message: `network must be one of: ${Object.keys(STELLAR_NETWORKS).join(", ")}` },
+);
+
+const SponsorWorkloadSchema = z
+  .string()
+  .min(1, "workload must not be empty")
+  .max(SPONSOR_WORKLOAD_MAX_LENGTH, `workload must be at most ${SPONSOR_WORKLOAD_MAX_LENGTH} characters`)
+  .regex(
+    /^[a-zA-Z0-9._:-]+$/,
+    "workload may only contain letters, digits, '.', '_', ':' and '-'",
+  );
+
+/**
+ * Schema for POST /sponsors/topups — a sponsor top-up request.
+ *
+ * - `idempotencyKey`: required, opaque client key used to deduplicate
+ *   submissions. Replaying the same key with an identical payload returns the
+ *   original result; replaying it with a different payload is rejected.
+ * - `network`: Stellar network the sponsor account belongs to. Defaults to the
+ *   server's configured network when omitted.
+ * - `workload`: logical workload the sponsor account is dedicated to.
+ * - `sponsorAccount`: optional explicit sponsor public key. When omitted the
+ *   account is resolved from the (network, workload) mapping.
+ * - `amount`: positive decimal string in the asset's display units.
+ * - `asset`: asset identifier (e.g. "native" or "CODE:ISSUER").
+ * - `destination`: optional public key receiving the top-up funds.
+ * - `transferHash`: optional Stellar transaction hash of the funding transfer,
+ *   used for duplicate-transfer detection.
+ */
+export const SponsorTopUpRequestSchema = z.object({
+  idempotencyKey: z
+    .string()
+    .min(1, "idempotencyKey is required")
+    .max(
+      SPONSOR_IDEMPOTENCY_KEY_MAX_LENGTH,
+      `idempotencyKey must be at most ${SPONSOR_IDEMPOTENCY_KEY_MAX_LENGTH} characters`,
+    )
+    .regex(
+      /^[a-zA-Z0-9._:-]+$/,
+      "idempotencyKey may only contain letters, digits, '.', '_', ':' and '-'",
+    ),
+  network: SponsorNetworkSchema.optional(),
+  workload: SponsorWorkloadSchema,
+  sponsorAccount: StellarPublicKeySchema.optional(),
+  amount: PositiveDecimalAmountSchema,
+  asset: z.string().min(1, "asset is required"),
+  destination: StellarPublicKeySchema.optional(),
+  transferHash: z
+    .string()
+    .regex(/^[0-9a-fA-F]{64}$/, "transferHash must be a 64-character hex string")
+    .optional(),
+});
+
+export type SponsorTopUpRequest = z.infer<typeof SponsorTopUpRequestSchema>;
+
+/**
+ * Schema for GET /sponsors/reconciliation — reconcile sponsor balances against
+ * internal sponsorship records.
+ *
+ * - `network`: optional network filter.
+ * - `workload`: optional workload filter.
+ * - `sponsorAccount`: optional sponsor public key filter.
+ * - `limit`: optional positive integer, defaults to 100, max 1000.
+ * - `includeBalanced`: optional boolean (default false) controlling whether
+ *   accounts whose on-chain balance matches internal records are returned.
+ */
+export const SponsorReconciliationQuerySchema = z.object({
+  network: SponsorNetworkSchema.optional(),
+  workload: SponsorWorkloadSchema.optional(),
+  sponsorAccount: StellarPublicKeySchema.optional(),
+  limit: z
+    .union([z.string(), z.number()])
+    .transform((val) => (typeof val === "string" ? Number(val) : val))
+    .refine((val) => Number.isInteger(val) && val > 0, {
+      message: "limit must be a positive integer",
+    })
+    .refine((val) => val <= SPONSOR_RECONCILIATION_MAX_LIMIT, {
+      message: `limit must be at most ${SPONSOR_RECONCILIATION_MAX_LIMIT}`,
+    })
+    .optional(),
+  includeBalanced: z
+    .union([z.string(), z.boolean()])
+    .transform((val) => {
+      if (typeof val === "boolean") {
+        return val;
+      }
+      const lower = val.trim().toLowerCase();
+      if (lower === "true" || lower === "1") {
+        return true;
+      }
+      if (lower === "false" || lower === "0") {
+        return false;
+      }
+      return val;
+    })
+    .refine((val) => typeof val === "boolean", {
+      message: "includeBalanced must be a boolean",
+    })
+    .optional(),
+});
+
+export type SponsorReconciliationQuery = z.infer<typeof SponsorReconciliationQuerySchema>;
+
+/**
+ * Schema for POST /sponsors/accounts — register a sponsor account bound to a
+ * (network, workload) pair. Multiple accounts may exist per network, but the
+ * (network, workload) pair must be unique.
+ */
+export const SponsorAccountRequestSchema = z.object({
+  account: StellarPublicKeySchema,
+  network: SponsorNetworkSchema,
+  workload: SponsorWorkloadSchema,
+  label: z
+    .string()
+    .min(1, "label must not be empty")
+    .max(SPONSOR_LABEL_MAX_LENGTH, `label must be at most ${SPONSOR_LABEL_MAX_LENGTH} characters`)
+    .optional(),
+  enabled: z.boolean().optional(),
+});
+
+export type SponsorAccountRequest = z.infer<typeof SponsorAccountRequestSchema>;
+
+/**
+ * Schema for GET /sponsors/accounts — list sponsor accounts filtered by
+ * network and/or workload.
+ */
+export const SponsorAccountQuerySchema = z.object({
+  network: SponsorNetworkSchema.optional(),
+  workload: SponsorWorkloadSchema.optional(),
+  enabled: z
+    .union([z.string(), z.boolean()])
+    .transform((val) => {
+      if (typeof val === "boolean") {
+        return val;
+      }
+      const lower = val.trim().toLowerCase();
+      if (lower === "true" || lower === "1") {
+        return true;
+      }
+      if (lower === "false" || lower === "0") {
+        return false;
+      }
+      return val;
+    })
+    .refine((val) => typeof val === "boolean", {
+      message: "enabled must be a boolean",
+    })
+    .optional(),
+});
+
+export type SponsorAccountQuery = z.infer<typeof SponsorAccountQuerySchema>;
+
+/**
+ * Schema for POST /sponsors/withdrawals — a sponsor withdrawal request.
+ *
+ * Withdrawals above the configured approval threshold require one or more
+ * approver public keys. `thresholdMetadata` carries the policy snapshot the
+ * request was evaluated against so the audit record is self-describing.
+ */
+export const SponsorWithdrawalRequestSchema = z.object({
+  sponsorAccount: StellarPublicKeySchema,
+  network:

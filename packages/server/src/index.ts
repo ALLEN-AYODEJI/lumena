@@ -25,6 +25,43 @@ export {
   type SponsorReserveExposureOpts,
 } from "./fee-sponsor/reserves.js";
 export {
+  SponsorReconciliationService,
+  SponsorReconciliationError,
+  type SponsorReconciliationOpts,
+  type SponsorReconciliationRecord,
+  type SponsorReconciliationReport,
+  type SponsorReconciliationDiscrepancy,
+  type SponsorReconciliationDiscrepancyKind,
+} from "./fee-sponsor/reconciliation.js";
+export {
+  SponsorTopUpService,
+  SponsorTopUpError,
+  DuplicateSponsorTransferError,
+  type SponsorTopUpOpts,
+  type SponsorTopUpRequest,
+  type SponsorTopUpResult,
+  type SponsorTopUpRecord,
+  type SponsorTransferFingerprint,
+} from "./fee-sponsor/topup.js";
+export {
+  SponsorAccountRegistry,
+  SponsorAccountRegistryError,
+  type SponsorAccountRegistryOpts,
+  type SponsorAccountConfig,
+  type SponsorAccountSelector,
+  type SponsorAccountResolution,
+} from "./fee-sponsor/accounts.js";
+export {
+  SponsorWithdrawalService,
+  SponsorWithdrawalApprovalError,
+  type SponsorWithdrawalOpts,
+  type SponsorWithdrawalRequest,
+  type SponsorWithdrawalResult,
+  type SponsorWithdrawalApprovalThreshold,
+  type SponsorWithdrawalAuditRecord,
+  type SponsorWithdrawalStatus,
+} from "./fee-sponsor/withdrawal.js";
+export {
   WebhookDispatcher,
   verifyWebhookSignature,
   type WebhookDispatcherOpts,

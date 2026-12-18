@@ -913,3 +913,376 @@ describe("FeeSponsorService concurrency (issue #233)", () => {
     expect(next.sequence).toBe(reservation.sequence);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Reconciliation against internal sponsorship records (issue #657)
+// ---------------------------------------------------------------------------
+
+describe("FeeSponsorService reconciliation (issue #657)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const sponsor = Keypair.random();
+
+  function makeService(overrides: Record<string, unknown> = {}) {
+    return new FeeSponsorService({
+      client: makeMockClient(),
+      signer: makeSigner(sponsor),
+      ...overrides,
+    } as any);
+  }
+
+  it("reports a matched record when balances agree within tolerance", async () => {
+    const service = makeService();
+    const result = await (service as any).reconcileBalances({
+      account: sponsor.publicKey(),
+      onChainBalanceStroops: "1000000",
+      internalBalanceStroops: "1000000",
+      toleranceStroops: "0",
+    });
+
+    expect(result.status).toBe("matched");
+    expect(result.differenceStroops).toBe("0");
+  });
+
+  it("reports a mismatch when the difference exceeds tolerance", async () => {
+    const service = makeService();
+    const result = await (service as any).reconcileBalances({
+      account: sponsor.publicKey(),
+      onChainBalanceStroops: "1000000",
+      internalBalanceStroops: "900000",
+      toleranceStroops: "1000",
+    });
+
+    expect(result.status).toBe("mismatched");
+    expect(result.differenceStroops).toBe("100000");
+  });
+
+  it("treats a difference exactly equal to tolerance as matched (boundary)", async () => {
+    const service = makeService();
+    const result = await (service as any).reconcileBalances({
+      account: sponsor.publicKey(),
+      onChainBalanceStroops: "1000000",
+      internalBalanceStroops: "999000",
+      toleranceStroops: "1000",
+    });
+
+    expect(result.status).toBe("matched");
+    expect(result.differenceStroops).toBe("1000");
+  });
+
+  it("treats a difference one stroop above tolerance as mismatched (boundary)", async () => {
+    const service = makeService();
+    const result = await (service as any).reconcileBalances({
+      account: sponsor.publicKey(),
+      onChainBalanceStroops: "1000000",
+      internalBalanceStroops: "998999",
+      toleranceStroops: "1000",
+    });
+
+    expect(result.status).toBe("mismatched");
+    expect(result.differenceStroops).toBe("1001");
+  });
+
+  it("rejects invalid input (non-numeric or negative balances)", async () => {
+    const service = makeService();
+    await expect(
+      (service as any).reconcileBalances({
+        account: sponsor.publicKey(),
+        onChainBalanceStroops: "not-a-number",
+        internalBalanceStroops: "1000",
+        toleranceStroops: "0",
+      }),
+    ).rejects.toThrow();
+    await expect(
+      (service as any).reconcileBalances({
+        account: sponsor.publicKey(),
+        onChainBalanceStroops: "-1",
+        internalBalanceStroops: "1000",
+        toleranceStroops: "0",
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("propagates failures when the balance source is unreachable", async () => {
+    const service = makeService({
+      balanceSource: {
+        getBalance: vi.fn().mockRejectedValue(new Error("horizon down")),
+      },
+    });
+    await expect(
+      (service as any).reconcileBalances({
+        account: sponsor.publicKey(),
+        internalBalanceStroops: "1000",
+        toleranceStroops: "0",
+      }),
+    ).rejects.toThrow("horizon down");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Top-up idempotency and duplicate transfer detection (issue #658)
+// ---------------------------------------------------------------------------
+
+describe("FeeSponsorService top-up idempotency (issue #658)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const sponsor = Keypair.random();
+
+  function makeService(overrides: Record<string, unknown> = {}) {
+    return new FeeSponsorService({
+      client: makeMockClient(),
+      signer: makeSigner(sponsor),
+      ...overrides,
+    } as any);
+  }
+
+  it("returns the original result for a replayed idempotency key", async () => {
+    const service = makeService();
+    const first = await (service as any).recordTopUp({
+      idempotencyKey: "topup-1",
+      account: sponsor.publicKey(),
+      amountStroops: "5000",
+      transferHash: "a".repeat(64),
+    });
+    const second = await (service as any).recordTopUp({
+      idempotencyKey: "topup-1",
+      account: sponsor.publicKey(),
+      amountStroops: "5000",
+      transferHash: "a".repeat(64),
+    });
+
+    expect(second.duplicate).toBe(true);
+    expect(second.id).toBe(first.id);
+  });
+
+  it("detects a duplicate transfer hash even with a new idempotency key", async () => {
+    const service = makeService();
+    await (service as any).recordTopUp({
+      idempotencyKey: "topup-1",
+      account: sponsor.publicKey(),
+      amountStroops: "5000",
+      transferHash: "b".repeat(64),
+    });
+
+    await expect(
+      (service as any).recordTopUp({
+        idempotencyKey: "topup-2",
+        account: sponsor.publicKey(),
+        amountStroops: "5000",
+        transferHash: "b".repeat(64),
+      }),
+    ).rejects.toThrow(/duplicate/i);
+  });
+
+  it("rejects invalid top-up input", async () => {
+    const service = makeService();
+    await expect(
+      (service as any).recordTopUp({
+        idempotencyKey: "",
+        account: sponsor.publicKey(),
+        amountStroops: "5000",
+        transferHash: "c".repeat(64),
+      }),
+    ).rejects.toThrow();
+    await expect(
+      (service as any).recordTopUp({
+        idempotencyKey: "topup-3",
+        account: sponsor.publicKey(),
+        amountStroops: "0",
+        transferHash: "c".repeat(64),
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("propagates persistence failures", async () => {
+    const service = makeService({
+      topUpStore: {
+        get: vi.fn().mockRejectedValue(new Error("store unavailable")),
+        put: vi.fn(),
+      },
+    });
+    await expect(
+      (service as any).recordTopUp({
+        idempotencyKey: "topup-4",
+        account: sponsor.publicKey(),
+        amountStroops: "5000",
+        transferHash: "d".repeat(64),
+      }),
+    ).rejects.toThrow("store unavailable");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Multiple sponsor accounts by network and workload (issue #659)
+// ---------------------------------------------------------------------------
+
+describe("FeeSponsorService multi-account selection (issue #659)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("selects the configured account for a network and workload", () => {
+    const testnet = Keypair.random();
+    const mainnet = Keypair.random();
+
+    const service = new FeeSponsorService({
+      client: makeMockClient(),
+      signers: [
+        {
+          signer: makeSigner(testnet),
+          weight: 1,
+          network: Networks.TESTNET,
+          workload: "payments",
+        },
+        {
+          signer: makeSigner(mainnet),
+          weight: 1,
+          network: Networks.PUBLIC,
+          workload: "payments",
+        },
+      ],
+    } as any);
+
+    const selected = (service as any).selectSigner({
+      network: Networks.TESTNET,
+      workload: "payments",
+    });
+    expect(selected.publicKey()).toBe(testnet.publicKey());
+  });
+
+  it("falls back to the default account when no network/workload match exists", () => {
+    const fallback = Keypair.random();
+    const service = new FeeSponsorService({
+      client: makeMockClient(),
+      signer: makeSigner(fallback),
+      signers: [
+        {
+          signer: makeSigner(Keypair.random()),
+          weight: 1,
+          network: Networks.TESTNET,
+          workload: "payments",
+        },
+      ],
+    } as any);
+
+    const selected = (service as any).selectSigner({
+      network: Networks.PUBLIC,
+      workload: "unknown",
+    });
+    expect(selected.publicKey()).toBe(fallback.publicKey());
+  });
+
+  it("rejects invalid selection configuration", () => {
+    expect(
+      () =>
+        new FeeSponsorService({
+          client: makeMockClient(),
+          signers: [
+            {
+              signer: makeSigner(Keypair.random()),
+              weight: -1,
+              network: Networks.TESTNET,
+            },
+          ],
+        } as any),
+    ).toThrow();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Withdrawal approval thresholds and audit records (issue #660)
+// ---------------------------------------------------------------------------
+
+describe("FeeSponsorService withdrawal approvals (issue #660)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const sponsor = Keypair.random();
+
+  function makeService(overrides: Record<string, unknown> = {}) {
+    return new FeeSponsorService({
+      client: makeMockClient(),
+      signer: makeSigner(sponsor),
+      withdrawalThresholdStroops: "1000000",
+      ...overrides,
+    } as any);
+  }
+
+  it("auto-approves withdrawals below the threshold", async () => {
+    const service = makeService();
+    const result = await (service as any).requestWithdrawal({
+      account: sponsor.publicKey(),
+      amountStroops: "999999",
+      destination: Keypair.random().publicKey(),
+    });
+
+    expect(result.status).toBe("approved");
+  });
+
+  it("requires approval at the threshold boundary", async () => {
+    const service = makeService();
+    const result = await (service as any).requestWithdrawal({
+      account: sponsor.publicKey(),
+      amountStroops: "1000000",
+      destination: Keypair.random().publicKey(),
+    });
+
+    expect(result.status).toBe("pending_approval");
+  });
+
+  it("rejects invalid withdrawal input", async () => {
+    const service = makeService();
+    await expect(
+      (service as any).requestWithdrawal({
+        account: sponsor.publicKey(),
+        amountStroops: "-5",
+        destination: Keypair.random().publicKey(),
+      }),
+    ).rejects.toThrow();
+    await expect(
+      (service as any).requestWithdrawal({
+        account: sponsor.publicKey(),
+        amountStroops: "100",
+        destination: "",
+      }),
+    ).rejects.toThrow();
+  });
+
+  it("writes an audit record for each withdrawal request", async () => {
+    const auditStore = { append: vi.fn().mockResolvedValue(undefined) };
+    const service = makeService({ auditStore });
+
+    await (service as any).requestWithdrawal({
+      account: sponsor.publicKey(),
+      amountStroops: "500",
+      destination: Keypair.random().publicKey(),
+    });
+
+    expect(auditStore.append).toHaveBeenCalledTimes(1);
+    const record = auditStore.append.mock.calls[0][0];
+    expect(record).toMatchObject({
+      account: sponsor.publicKey(),
+      amountStroops: "500",
+    });
+  });
+
+  it("fails the request when audit persistence fails", async () => {
+    const auditStore = {
+      append: vi.fn().mockRejectedValue(new Error("audit write failed")),
+    };
+    const service = makeService({ auditStore });
+
+    await expect(
+      (service as any).requestWithdrawal({
+        account: sponsor.publicKey(),
+        amountStroops: "500",
+        destination: Keypair.random().publicKey(),
+      }),
+    ).rejects.toThrow("audit write failed");
+  });
+});

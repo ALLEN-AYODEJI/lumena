@@ -429,4 +429,218 @@ describe('SponsorReserveExposureReportService', () => {
       expect(options.maxLimit).toBe(MAX_SPONSOR_RESERVE_EXPOSURE_LIMIT);
     });
   });
+
+  describe('reconcileSponsorBalances', () => {
+    function makeInternalRecord(
+      overrides: Partial<{
+        wallet: string;
+        asset: string;
+        sponsoredBalance: string;
+        reserveBalance: string;
+      }> = {},
+    ) {
+      return {
+        wallet: VALID_WALLET,
+        asset: 'native',
+        sponsoredBalance: '1000000',
+        reserveBalance: '500000',
+        ...overrides,
+      };
+    }
+
+    it('reports matched records when on-chain and internal balances agree', async () => {
+      repository.listExposureByWallet.mockResolvedValue([
+        makeEntry({
+          wallet: VALID_WALLET,
+          asset: 'native',
+          sponsoredBalance: '1000000',
+          reserveBalance: '500000',
+          exposure: '500000',
+        }),
+      ]);
+
+      const result = await service.reconcileSponsorBalances({
+        internalRecords: [makeInternalRecord()],
+      });
+
+      expect(result.matched).toHaveLength(1);
+      expect(result.mismatched).toHaveLength(0);
+      expect(result.matched[0]).toMatchObject({
+        wallet: VALID_WALLET,
+        asset: 'native',
+        onChainSponsoredBalance: '1000000',
+        internalSponsoredBalance: '1000000',
+        onChainReserveBalance: '500000',
+        internalReserveBalance: '500000',
+      });
+      expect(result.totals.matchedCount).toBe(1);
+      expect(result.totals.mismatchedCount).toBe(0);
+    });
+
+    it('reports mismatched records when balances diverge', async () => {
+      repository.listExposureByWallet.mockResolvedValue([
+        makeEntry({
+          wallet: VALID_WALLET,
+          asset: 'native',
+          sponsoredBalance: '1000000',
+          reserveBalance: '500000',
+          exposure: '500000',
+        }),
+      ]);
+
+      const result = await service.reconcileSponsorBalances({
+        internalRecords: [
+          makeInternalRecord({ sponsoredBalance: '900000', reserveBalance: '500000' }),
+        ],
+      });
+
+      expect(result.matched).toHaveLength(0);
+      expect(result.mismatched).toHaveLength(1);
+      expect(result.mismatched[0]).toMatchObject({
+        wallet: VALID_WALLET,
+        asset: 'native',
+        onChainSponsoredBalance: '1000000',
+        internalSponsoredBalance: '900000',
+        sponsoredBalanceDelta: '100000',
+        onChainReserveBalance: '500000',
+        internalReserveBalance: '500000',
+        reserveBalanceDelta: '0',
+      });
+      expect(result.totals.mismatchedCount).toBe(1);
+    });
+
+    it('treats differences within the tolerance as matched', async () => {
+      repository.listExposureByWallet.mockResolvedValue([
+        makeEntry({
+          wallet: VALID_WALLET,
+          asset: 'native',
+          sponsoredBalance: '1000000',
+          reserveBalance: '500000',
+          exposure: '500000',
+        }),
+      ]);
+
+      const result = await service.reconcileSponsorBalances({
+        internalRecords: [
+          makeInternalRecord({ sponsoredBalance: '1000005', reserveBalance: '499995' }),
+        ],
+        tolerance: '5',
+      });
+
+      expect(result.matched).toHaveLength(1);
+      expect(result.mismatched).toHaveLength(0);
+    });
+
+    it('treats differences exactly at the tolerance boundary as matched', async () => {
+      repository.listExposureByWallet.mockResolvedValue([
+        makeEntry({
+          wallet: VALID_WALLET,
+          asset: 'native',
+          sponsoredBalance: '1000000',
+          reserveBalance: '500000',
+          exposure: '500000',
+        }),
+      ]);
+
+      const result = await service.reconcileSponsorBalances({
+        internalRecords: [
+          makeInternalRecord({ sponsoredBalance: '1000010', reserveBalance: '500000' }),
+        ],
+        tolerance: '10',
+      });
+
+      expect(result.matched).toHaveLength(1);
+      expect(result.mismatched).toHaveLength(0);
+    });
+
+    it('treats differences just beyond the tolerance boundary as mismatched', async () => {
+      repository.listExposureByWallet.mockResolvedValue([
+        makeEntry({
+          wallet: VALID_WALLET,
+          asset: 'native',
+          sponsoredBalance: '1000000',
+          reserveBalance: '500000',
+          exposure: '500000',
+        }),
+      ]);
+
+      const result = await service.reconcileSponsorBalances({
+        internalRecords: [
+          makeInternalRecord({ sponsoredBalance: '1000011', reserveBalance: '500000' }),
+        ],
+        tolerance: '10',
+      });
+
+      expect(result.matched).toHaveLength(0);
+      expect(result.mismatched).toHaveLength(1);
+      expect(result.mismatched[0].sponsoredBalanceDelta).toBe('11');
+    });
+
+    it('uses a zero tolerance by default', async () => {
+      repository.listExposureByWallet.mockResolvedValue([
+        makeEntry({
+          wallet: VALID_WALLET,
+          asset: 'native',
+          sponsoredBalance: '1000000',
+          reserveBalance: '500000',
+          exposure: '500000',
+        }),
+      ]);
+
+      const result = await service.reconcileSponsorBalances({
+        internalRecords: [makeInternalRecord({ sponsoredBalance: '1000001' })],
+      });
+
+      expect(result.mismatched).toHaveLength(1);
+    });
+
+    it('rejects invalid internal record input', async () => {
+      repository.listExposureByWallet.mockResolvedValue([makeEntry()]);
+
+      await expect(
+        service.reconcileSponsorBalances({
+          internalRecords: [makeInternalRecord({ wallet: 'not-a-wallet' })],
+        }),
+      ).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.INVALID_INTERNAL_RECORD,
+      });
+    });
+
+    it('rejects internal records with malformed balances', async () => {
+      repository.listExposureByWallet.mockResolvedValue([makeEntry()]);
+
+      await expect(
+        service.reconcileSponsorBalances({
+          internalRecords: [makeInternalRecord({ sponsoredBalance: 'not-a-number' })],
+        }),
+      ).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.INVALID_INTERNAL_RECORD,
+      });
+    });
+
+    it('rejects a negative tolerance', async () => {
+      repository.listExposureByWallet.mockResolvedValue([makeEntry()]);
+
+      await expect(
+        service.reconcileSponsorBalances({
+          internalRecords: [makeInternalRecord()],
+          tolerance: '-1',
+        }),
+      ).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.INVALID_TOLERANCE,
+      });
+    });
+
+    it('wraps on-chain load failures in a repository failure error', async () => {
+      repository.listExposureByWallet.mockRejectedValue(new Error('rpc unavailable'));
+
+      await expect(
+        service.reconcileSponsorBalances({
+          internalRecords: [makeInternalRecord()],
+        }),
+      ).rejects.toMatchObject({
+        code: SponsorReserveExposureReportErrorCode.REPOSITORY_FAILURE,
+      });
+    });
+  });
 });
