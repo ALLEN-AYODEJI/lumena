@@ -9,6 +9,71 @@ export interface SponsorReserveOpts {
   fetchImpl?: typeof fetch;
   /** Optional maximum exposure in XLM before the report flags a limit breach. */
   maxExposureXlm?: number;
+  /**
+   * Tolerance in XLM used when reconciling internal sponsorship records against
+   * on-chain reserves. Differences whose absolute value is less than or equal to
+   * this tolerance are not reported as discrepancies. Defaults to 0.
+   */
+  reconciliationToleranceXlm?: number;
+}
+
+/**
+ * Internal sponsorship record used as the source of truth when reconciling
+ * sponsor balances against on-chain reserves.
+ */
+export interface InternalSponsorshipRecord {
+  /** Wallet address the sponsor has sponsored reserves for. */
+  wallet: string;
+  /** Number of base reserves recorded internally for this wallet. */
+  reserves: number;
+}
+
+/** A single mismatch between internal sponsorship records and on-chain reserves. */
+export interface SponsorReconciliationDiscrepancy {
+  /** Wallet address the discrepancy applies to. */
+  wallet: string;
+  /** Reserves recorded internally, or 0 when the wallet is missing internally. */
+  internalReserves: number;
+  /** Reserves observed on-chain, or 0 when the wallet is missing on-chain. */
+  onChainReserves: number;
+  /** `internalReserves - onChainReserves`. */
+  difference: number;
+  /** Difference expressed in XLM. */
+  differenceXlm: number;
+  /** Classification of the discrepancy. */
+  kind: "missing-on-chain" | "missing-internal" | "amount-mismatch";
+}
+
+/** Result of reconciling internal sponsorship records against on-chain reserves. */
+export interface SponsorReconciliationResult {
+  sponsor: string;
+  /** Horizon `num_sponsoring` for the sponsor account. */
+  numSponsoring: number;
+  /** Sum of reserves recorded internally across all reported wallets. */
+  internalReserves: number;
+  /** Sum of reserves observed on-chain across all reported wallets. */
+  onChainReserves: number;
+  /** Sponsored reserves not attributed to any reported wallet. */
+  untrackedReserves: number;
+  baseReserveXlm: number;
+  /** Tolerance in XLM applied when comparing reserves. */
+  toleranceXlm: number;
+  /** Whether the internal records and on-chain reserves agree within tolerance. */
+  reconciled: boolean;
+  discrepancies: SponsorReconciliationDiscrepancy[];
+  /** ISO-8601 timestamp of when the reconciliation was generated. */
+  generatedAt: string;
+}
+
+/** Thrown when an internal sponsorship record is malformed. */
+export class InvalidSponsorshipRecordError extends Error {
+  readonly wallet: string;
+
+  constructor(wallet: string, message: string) {
+    super(message);
+    this.name = "InvalidSponsorshipRecordError";
+    this.wallet = wallet;
+  }
 }
 
 /** Thrown when a wallet address passed to the exposure report is not a valid Ed25519 public key. */
@@ -138,6 +203,7 @@ export class SponsorReserveService {
   private baseReserveXlm: number;
   private fetchImpl: typeof fetch;
   private maxExposureXlm?: number;
+  private reconciliationToleranceXlm: number;
 
   constructor(opts: SponsorReserveOpts) {
     this.client = opts.client;
@@ -145,6 +211,7 @@ export class SponsorReserveService {
     this.baseReserveXlm = opts.baseReserveXlm ?? 0.5;
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.maxExposureXlm = opts.maxExposureXlm;
+    this.reconciliationToleranceXlm = opts.reconciliationToleranceXlm ?? 0;
   }
 
   async getWalletReserves(address: string): Promise<WalletReserveEntry> {
@@ -270,6 +337,96 @@ export class SponsorReserveService {
       limits,
       generatedAt: new Date().toISOString(),
       wallets: entries,
+    };
+  }
+
+  /**
+   * Reconciles internal sponsorship records against on-chain sponsor reserves.
+   *
+   * - Every wallet address (from both internal records and the on-chain report)
+   *   is validated as an Ed25519 public key; invalid input throws
+   *   {@link InvalidWalletAddressError} before any network call is made.
+   * - Internal records must have a non-negative, finite `reserves` value;
+   *   otherwise {@link InvalidSponsorshipRecordError} is thrown.
+   * - Duplicate internal records for the same wallet are rejected with
+   *   {@link InvalidSponsorshipRecordError} to avoid ambiguous accounting.
+   * - Differences whose absolute XLM value is less than or equal to
+   *   `reconciliationToleranceXlm` are ignored.
+   * - Sponsor and wallet load failures propagate as
+   *   {@link SponsorAccountLoadError} / {@link WalletAccountLoadError}, matching
+   *   {@link getExposureReport}.
+   */
+  async reconcile(
+    records: InternalSponsorshipRecord[],
+    wallets: string[] = [],
+  ): Promise<SponsorReconciliationResult> {
+    const internalByWallet = new Map<string, number>();
+    for (const record of records) {
+      if (!StrKey.isValidEd25519PublicKey(record.wallet)) {
+        throw new InvalidWalletAddressError(record.wallet);
+      }
+      if (!Number.isFinite(record.reserves) || record.reserves < 0) {
+        throw new InvalidSponsorshipRecordError(
+          record.wallet,
+          `Invalid reserve count for wallet ${record.wallet}: ${record.reserves}`,
+        );
+      }
+      if (internalByWallet.has(record.wallet)) {
+        throw new InvalidSponsorshipRecordError(
+          record.wallet,
+          `Duplicate internal sponsorship record for wallet ${record.wallet}`,
+        );
+      }
+      internalByWallet.set(record.wallet, record.reserves);
+    }
+
+    const allWallets = [...new Set([...internalByWallet.keys(), ...wallets])];
+    const report = await this.getExposureReport(allWallets);
+    const onChainByWallet = new Map<string, number>();
+    for (const entry of report.wallets) {
+      onChainByWallet.set(entry.address, entry.reserves);
+    }
+
+    const discrepancies: SponsorReconciliationDiscrepancy[] = [];
+    let internalReserves = 0;
+    let onChainReserves = 0;
+
+    for (const wallet of allWallets) {
+      const internal = internalByWallet.get(wallet) ?? 0;
+      const onChain = onChainByWallet.get(wallet) ?? 0;
+      internalReserves += internal;
+      onChainReserves += onChain;
+
+      const difference = internal - onChain;
+      const differenceXlm = toXlm(difference, this.baseReserveXlm);
+      if (Math.abs(differenceXlm) <= this.reconciliationToleranceXlm) continue;
+
+      let kind: SponsorReconciliationDiscrepancy["kind"];
+      if (onChain === 0 && internal > 0) kind = "missing-on-chain";
+      else if (internal === 0 && onChain > 0) kind = "missing-internal";
+      else kind = "amount-mismatch";
+
+      discrepancies.push({
+        wallet,
+        internalReserves: internal,
+        onChainReserves: onChain,
+        difference,
+        differenceXlm,
+        kind,
+      });
+    }
+
+    return {
+      sponsor: this.sponsorPublicKey,
+      numSponsoring: report.numSponsoring,
+      internalReserves,
+      onChainReserves,
+      untrackedReserves: report.untrackedReserves,
+      baseReserveXlm: this.baseReserveXlm,
+      toleranceXlm: this.reconciliationToleranceXlm,
+      reconciled: discrepancies.length === 0,
+      discrepancies,
+      generatedAt: new Date().toISOString(),
     };
   }
 

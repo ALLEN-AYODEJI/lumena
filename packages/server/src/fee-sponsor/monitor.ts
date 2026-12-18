@@ -10,6 +10,44 @@ export interface SponsorAccountConfig {
   draining?: boolean;
 }
 
+export interface InternalSponsorshipRecord {
+  publicKey: string;
+  /** Total XLM currently reserved/sponsored according to internal records. */
+  reservedXlm: number;
+}
+
+export interface SponsorReconciliationOpts {
+  /** Enable periodic reconciliation of on-chain balances against internal records. Defaults to false. */
+  enabled?: boolean;
+  /** How often reconciliation runs, in milliseconds. Defaults to `pollIntervalMs`. */
+  intervalMs?: number;
+  /** Absolute XLM tolerance below which a difference is not reported. Defaults to 0. */
+  toleranceXlm?: number;
+  /** Provider returning internal sponsorship records keyed by sponsor public key. */
+  recordProvider?: () => InternalSponsorshipRecord[] | Promise<InternalSponsorshipRecord[]>;
+  /** Called whenever a discrepancy is detected. Errors are logged, not thrown. */
+  onDiscrepancy?: (discrepancy: SponsorReconciliationDiscrepancy) => void | Promise<void>;
+}
+
+export interface SponsorReconciliationDiscrepancy {
+  publicKey: string;
+  /** On-chain native balance in XLM. */
+  onChainBalanceXlm: number;
+  /** Reserved amount reported by internal records in XLM. */
+  internalReservedXlm: number;
+  /** onChainBalanceXlm - internalReservedXlm. */
+  differenceXlm: number;
+  toleranceXlm: number;
+  timestamp: string;
+}
+
+export interface SponsorReconciliationResult {
+  checkedAt: string;
+  discrepancies: SponsorReconciliationDiscrepancy[];
+  /** Accounts whose balance could not be loaded. */
+  errors: Array<{ publicKey: string; message: string }>;
+}
+
 export interface SponsorMonitorOpts {
   client: StellarClient;
   sponsorPublicKey: string;
@@ -20,6 +58,8 @@ export interface SponsorMonitorOpts {
   webhookDispatcher?: WebhookDispatcher;
   /** Additional sponsor accounts to monitor alongside `sponsorPublicKey`. */
   sponsorAccounts?: SponsorAccountConfig[];
+  /** Optional periodic reconciliation against internal sponsorship records. */
+  reconciliation?: SponsorReconciliationOpts;
 }
 
 export interface CheckBalanceResult {
@@ -47,7 +87,12 @@ export class SponsorMonitorService {
   private webhookUrl?: string;
   private webhookDispatcher?: WebhookDispatcher;
   private intervalId: NodeJS.Timeout | null = null;
+  private reconciliationIntervalId: NodeJS.Timeout | null = null;
   private accounts: Map<string, SponsorAccountState> = new Map();
+  private reconciliation: Required<
+    Pick<SponsorReconciliationOpts, "enabled" | "intervalMs" | "toleranceXlm">
+  > &
+    Pick<SponsorReconciliationOpts, "recordProvider" | "onDiscrepancy">;
 
   constructor(opts: SponsorMonitorOpts) {
     this.client = opts.client;
@@ -82,6 +127,16 @@ export class SponsorMonitorService {
         draining: account.draining ?? false,
       });
     }
+
+    const reconciliation = opts.reconciliation ?? {};
+    const tolerance = reconciliation.toleranceXlm ?? 0;
+    this.reconciliation = {
+      enabled: reconciliation.enabled ?? false,
+      intervalMs: reconciliation.intervalMs ?? this.pollIntervalMs,
+      toleranceXlm: Number.isFinite(tolerance) && tolerance >= 0 ? tolerance : 0,
+      recordProvider: reconciliation.recordProvider,
+      onDiscrepancy: reconciliation.onDiscrepancy,
+    };
   }
 
   /** Snapshot of all monitored sponsor accounts (including draining ones). */
@@ -99,6 +154,10 @@ export class SponsorMonitorService {
 
   get isRunning(): boolean {
     return this.intervalId !== null;
+  }
+
+  get isReconciliationRunning(): boolean {
+    return this.reconciliationIntervalId !== null;
   }
 
   async checkBalance(): Promise<CheckBalanceResult> {
@@ -127,6 +186,96 @@ export class SponsorMonitorService {
       }
     }
     return results;
+  }
+
+  /**
+   * Reconcile on-chain sponsor balances against internal sponsorship records.
+   * Never throws: provider and per-account load failures are captured in the result.
+   */
+  async reconcileBalances(): Promise<SponsorReconciliationResult> {
+    const checkedAt = new Date().toISOString();
+    const discrepancies: SponsorReconciliationDiscrepancy[] = [];
+    const errors: Array<{ publicKey: string; message: string }> = [];
+
+    if (!this.reconciliation.recordProvider) {
+      logger.warn(
+        "[SponsorMonitorService] Reconciliation requested without a recordProvider; skipping",
+      );
+      return { checkedAt, discrepancies, errors };
+    }
+
+    let records: InternalSponsorshipRecord[];
+    try {
+      records = await this.reconciliation.recordProvider();
+    } catch (err) {
+      logger.error({ err }, "[SponsorMonitorService] Failed to load internal sponsorship records");
+      return { checkedAt, discrepancies, errors };
+    }
+
+    const reservedByKey = new Map<string, number>();
+    for (const record of records ?? []) {
+      if (!record?.publicKey) continue;
+      const reserved = Number.isFinite(record.reservedXlm) ? record.reservedXlm : 0;
+      reservedByKey.set(record.publicKey, (reservedByKey.get(record.publicKey) ?? 0) + reserved);
+    }
+
+    for (const publicKey of this.accounts.keys()) {
+      try {
+        const account = await this.client.horizon.loadAccount(publicKey);
+        const nativeBalanceLine = account.balances.find((b) => b.asset_type === "native");
+        const onChainBalanceXlm = nativeBalanceLine ? parseFloat(nativeBalanceLine.balance) : 0;
+        const internalReservedXlm = reservedByKey.get(publicKey) ?? 0;
+        const differenceXlm = onChainBalanceXlm - internalReservedXlm;
+
+        if (Math.abs(differenceXlm) > this.reconciliation.toleranceXlm) {
+          const discrepancy: SponsorReconciliationDiscrepancy = {
+            publicKey,
+            onChainBalanceXlm,
+            internalReservedXlm,
+            differenceXlm,
+            toleranceXlm: this.reconciliation.toleranceXlm,
+            timestamp: checkedAt,
+          };
+          discrepancies.push(discrepancy);
+
+          logger.warn(
+            { ...discrepancy },
+            "[SponsorMonitorService] Sponsor balance discrepancy detected",
+          );
+
+          if (this.reconciliation.onDiscrepancy) {
+            try {
+              await this.reconciliation.onDiscrepancy(discrepancy);
+            } catch (err) {
+              logger.error(
+                { err, publicKey },
+                "[SponsorMonitorService] Error executing onDiscrepancy callback",
+              );
+            }
+          }
+
+          if (this.webhookDispatcher) {
+            try {
+              await this.webhookDispatcher.dispatch("balance.discrepancy", discrepancy);
+            } catch (err) {
+              logger.error(
+                { err, publicKey },
+                "[SponsorMonitorService] Failed to dispatch balance.discrepancy webhook event",
+              );
+            }
+          }
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        errors.push({ publicKey, message });
+        logger.error(
+          { err, publicKey },
+          "[SponsorMonitorService] Error reconciling sponsor account",
+        );
+      }
+    }
+
+    return { checkedAt, discrepancies, errors };
   }
 
   private async checkAccountBalance(publicKey: string): Promise<CheckBalanceResult> {
@@ -214,12 +363,23 @@ export class SponsorMonitorService {
     this.intervalId = setInterval(() => {
       this.checkAllBalances().catch(() => {});
     }, this.pollIntervalMs);
+
+    if (this.reconciliation.enabled && this.reconciliation.recordProvider) {
+      this.reconcileBalances().catch(() => {});
+      this.reconciliationIntervalId = setInterval(() => {
+        this.reconcileBalances().catch(() => {});
+      }, this.reconciliation.intervalMs);
+    }
   }
 
   stop(): void {
     if (this.intervalId) {
       clearInterval(this.intervalId);
       this.intervalId = null;
+    }
+    if (this.reconciliationIntervalId) {
+      clearInterval(this.reconciliationIntervalId);
+      this.reconciliationIntervalId = null;
     }
   }
 }

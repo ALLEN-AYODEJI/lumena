@@ -355,7 +355,10 @@ export const openApiSpec = {
       post: {
         summary: "Wrap Fee-Bump Transaction",
         description:
-          "Wraps a transaction envelope in a FeeBumpTransaction signed by the fee sponsor account.",
+          "Wraps a transaction envelope in a FeeBumpTransaction signed by the fee sponsor account. " +
+          "When multiple sponsor accounts are configured, the sponsor account is selected by the " +
+          "optional network and workload parameters (see the sponsor account selection rules below); " +
+          "if neither is supplied the default sponsor account for the request's network is used.",
         requestBody: {
           required: true,
           content: {
@@ -367,6 +370,22 @@ export const openApiSpec = {
                     type: "string",
                     description: "Base64 encoded Stellar transaction envelope XDR to wrap.",
                     example: "AAAAAG...",
+                  },
+                  network: {
+                    type: "string",
+                    description:
+                      "Optional Stellar network identifier used to select the sponsor account " +
+                      "(e.g. testnet, mainnet, or a configured network name). Defaults to the " +
+                      "server's configured default network.",
+                    example: "testnet",
+                  },
+                  workload: {
+                    type: "string",
+                    description:
+                      "Optional workload identifier used to select a dedicated sponsor account " +
+                      "(e.g. payroll, dapp-session). When omitted, the network's default sponsor " +
+                      "account is used.",
+                    example: "payroll",
                   },
                 },
                 required: ["xdr"],
@@ -383,14 +402,30 @@ export const openApiSpec = {
                   type: "object",
                   properties: {
                     feeBumpXdr: { type: "string", example: "AAAAAG..." },
+                    sponsorAccount: {
+                      type: "string",
+                      description: "Stellar public key of the sponsor account that signed the fee bump.",
+                      example: "GAD7654...",
+                    },
+                    network: { type: "string", example: "testnet" },
+                    workload: { type: "string", nullable: true, example: "payroll" },
                   },
                   required: ["feeBumpXdr"],
                 },
               },
             },
           },
+          "400": {
+            description:
+              "Invalid request validation error, including an unknown network or workload " +
+              "identifier that does not match any configured sponsor account",
+          },
           "401": { description: "Missing or invalid tenant API key" },
           "429": { $ref: "#/components/responses/QuotaExceeded" },
+          "503": {
+            description:
+              "No sponsor account is configured for the requested network/workload combination",
+          },
         },
       },
     },
@@ -398,7 +433,8 @@ export const openApiSpec = {
       post: {
         summary: "Submit Fee-Bump Transaction",
         description:
-          "Wraps and immediately submits a transaction to the Stellar network using the fee sponsor account.",
+          "Wraps and immediately submits a transaction to the Stellar network using the fee sponsor account. " +
+          "Sponsor account selection follows the same network/workload rules as POST /fee-bump.",
         requestBody: {
           required: true,
           content: {
@@ -410,6 +446,19 @@ export const openApiSpec = {
                     type: "string",
                     description: "Base64 encoded Stellar transaction envelope XDR.",
                     example: "AAAAAG...",
+                  },
+                  network: {
+                    type: "string",
+                    description:
+                      "Optional Stellar network identifier used to select the sponsor account. " +
+                      "Defaults to the server's configured default network.",
+                    example: "testnet",
+                  },
+                  workload: {
+                    type: "string",
+                    description:
+                      "Optional workload identifier used to select a dedicated sponsor account.",
+                    example: "payroll",
                   },
                 },
                 required: ["xdr"],
@@ -427,13 +476,82 @@ export const openApiSpec = {
                   properties: {
                     hash: { type: "string", example: "7f3b..." },
                     successful: { type: "boolean", example: true },
+                    sponsorAccount: {
+                      type: "string",
+                      description: "Stellar public key of the sponsor account that signed the fee bump.",
+                      example: "GAD7654...",
+                    },
                   },
                 },
               },
             },
           },
+          "400": {
+            description:
+              "Invalid request validation error, including an unknown network or workload identifier",
+          },
           "401": { description: "Missing or invalid tenant API key" },
           "429": { $ref: "#/components/responses/QuotaExceeded" },
+          "503": {
+            description:
+              "No sponsor account is configured for the requested network/workload combination",
+          },
+        },
+      },
+    },
+    "/sponsor/accounts": {
+      get: {
+        summary: "List Sponsor Accounts",
+        description:
+          "Lists the sponsor accounts configured on this server, grouped by network and workload. " +
+          "Each entry reports the sponsor account public key, the network it operates on, the " +
+          "optional workload it is dedicated to, and whether it is the default account for its " +
+          "network. Requires admin RBAC; non-admin callers receive 403. " +
+          "Failure semantics: if no sponsor accounts are configured the endpoint returns an empty " +
+          "list with 200; if the sponsor configuration is invalid the endpoint returns 500.",
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          {
+            name: "network",
+            in: "query",
+            required: false,
+            schema: { type: "string" },
+            description: "Restrict the listing to sponsor accounts configured for this network.",
+            example: "testnet",
+          },
+          {
+            name: "workload",
+            in: "query",
+            required: false,
+            schema: { type: "string" },
+            description: "Restrict the listing to sponsor accounts dedicated to this workload.",
+            example: "payroll",
+          },
+        ],
+        responses: {
+          "200": {
+            description: "Configured sponsor accounts",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    accounts: {
+                      type: "array",
+                      items: { $ref: "#/components/schemas/SponsorAccount" },
+                    },
+                    count: { type: "integer", example: 2 },
+                  },
+                  required: ["accounts", "count"],
+                },
+              },
+            },
+          },
+          "400": { description: "Invalid query parameter" },
+          "401": { description: "Missing or invalid tenant API key" },
+          "403": { description: "Caller is not an admin" },
+          "429": { $ref: "#/components/responses/QuotaExceeded" },
+          "500": { description: "Sponsor account configuration is invalid" },
         },
       },
     },
@@ -449,6 +567,9 @@ export const openApiSpec = {
           "Requires admin RBAC; non-admin callers receive 403. " +
           "Results are ordered by exposure descending, then by wallet address ascending, and can be " +
           "paginated with limit and offset. " +
+          "When multiple sponsor accounts are configured, the report is scoped to the account " +
+          "selected by the network and workload parameters; if neither is supplied the default " +
+          "sponsor account for the server's default network is used. " +
           "Failure semantics: if the sponsor account is not configured the endpoint returns 503; " +
           "if Horizon is unreachable or returns an error the endpoint returns 502 and no partial " +
           "report is returned.",
@@ -487,6 +608,26 @@ export const openApiSpec = {
               "amount, expressed as a decimal string in the native asset (XLM).",
             example: "1.5",
           },
+          {
+            name: "network",
+            in: "query",
+            required: false,
+            schema: { type: "string" },
+            description:
+              "Select the sponsor account configured for this network. Defaults to the server's " +
+              "configured default network.",
+            example: "testnet",
+          },
+          {
+            name: "workload",
+            in: "query",
+            required: false,
+            schema: { type: "string" },
+            description:
+              "Select the sponsor account dedicated to this workload. When omitted, the network's " +
+              "default sponsor account is used.",
+            example: "payroll",
+          },
         ],
         responses: {
           "200": {
@@ -500,7 +641,7 @@ export const openApiSpec = {
           "400": {
             description:
               "Invalid query parameter (malformed wallet address, non-numeric minExposure, " +
-              "or out-of-range pagination values)",
+              "out-of-range pagination values, or an unknown network/workload identifier)",
           },
           "401": { description: "Missing or invalid tenant API key" },
           "403": { description: "Caller is not an admin" },
@@ -510,120 +651,31 @@ export const openApiSpec = {
               "Upstream Stellar network (Horizon) request failed; no partial report is returned",
           },
           "503": {
-            description: "Sponsor account is not configured on this server",
-          },
-        },
-      },
-    },
-    "/wallets": {
-      get: {
-        summary: "List Registered Wallets",
-        description:
-          "Returns all wallet addresses registered in the WalletRegistry. Protected by API key authentication. Supports pagination via limit and offset query parameters and filtering by tag.",
-        security: [{ bearerAuth: [] }],
-        parameters: [
-          {
-            name: "limit",
-            in: "query",
-            required: false,
-            schema: { type: "integer", minimum: 1, maximum: 200, default: 50 },
-            description: "Maximum number of wallets to return.",
-          },
-          {
-            name: "offset",
-            in: "query",
-            required: false,
-            schema: { type: "integer", minimum: 0, default: 0 },
-            description: "Number of wallets to skip for pagination.",
-          },
-          {
-            name: "tag",
-            in: "query",
-            required: false,
-            schema: { type: "string", maxLength: 64 },
             description:
-              "Return only wallets carrying this tag. Matching is exact and case-sensitive.",
-            example: "treasury",
+              "Sponsor account is not configured on this server, or no sponsor account is " +
+              "configured for the requested network/workload combination",
           },
-        ],
-        responses: {
-          "200": {
-            description: "List of registered wallet addresses",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    wallets: {
-                      type: "array",
-                      items: { type: "string" },
-                      example: ["GAD7654...", "GCB2..."],
-                    },
-                    total: { type: "integer", example: 10 },
-                  },
-                  required: ["wallets", "total"],
-                },
-              },
-            },
-          },
-          "400": { description: "Invalid pagination or tag parameter" },
-          "401": { description: "Missing or invalid tenant API key" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
         },
       },
     },
-    "/wallets/{address}": {
-      patch: {
-        summary: "Update Wallet Metadata",
-        description:
-          "Partially updates operator metadata for a registered wallet: a human-readable label, " +
-          "a set of tags used for fleet management and filtering, and a free-form metadata object. " +
-          "Requires admin RBAC. At least one field must be provided. " +
-          "Size limits are enforced: label ≤ 128 characters, at most 32 tags of ≤ 64 characters each, " +
-          "and metadata serialized as JSON ≤ 4096 bytes. Exceeding any limit returns 400.",
-        security: [{ bearerAuth: [] }],
-        parameters: [
-          {
-            name: "address",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            description: "Stellar public key address of the wallet.",
-          },
-        ],
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: { $ref: "#/components/schemas/WalletPatch" },
-            },
-          },
-        },
-        responses: {
-          "200": {
-            description: "Wallet metadata updated",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/WalletMetadata" },
-              },
-            },
-          },
-          "400": {
-            description:
-              "Invalid patch payload or size limit exceeded (label, tags, or metadata)",
-          },
-          "401": { description: "Missing or invalid tenant API key" },
-          "403": { description: "Caller is not an admin" },
-          "404": { description: "Wallet not found" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-        },
-      },
-    },
-    "/wallet/create": {
+    "/sponsor/reconcile": {
       post: {
-        summary: "Create Seedless Wallet",
+        summary: "Reconcile Sponsor Balances Against Internal Records",
         description:
-          "Provisions a sponsored Stellar account. To create an account controlled by a native client, provide ownerPublicKey; the client then initializes its multisig signer before submitting transactions.",
+          "Reconciles the on-chain balance of a sponsor account against the internal sponsorship " +
+          "ledger (recorded top-ups, withdrawals, and reserve exposure). The response reports the " +
+          "on-chain balance, the internally recorded balance, the signed difference, and a list of " +
+          "discrepancies with per-entry explanations. " +
+          "Requires admin RBAC; non-admin callers receive 403. " +
+          "The reconciliation is read-only: it never mutates the internal ledger or submits " +
+          "transactions. " +
+          "When multiple sponsor accounts are configured, the reconciliation is scoped to the " +
+          "account selected by the network and workload parameters; if neither is supplied the " +
+          "default sponsor account for the server's default network is used. " +
+          "Failure semantics: if the sponsor account is not configured the endpoint returns 503; " +
+          "if Horizon is unreachable or returns an error the endpoint returns 502 and no partial " +
+          "result is returned; if the internal ledger cannot be read the endpoint returns 500.",
+        security: [{ bearerAuth: [] }],
         requestBody: {
           required: false,
           content: {
@@ -631,9 +683,28 @@ export const openApiSpec = {
               schema: {
                 type: "object",
                 properties: {
-                  ownerPublicKey: {
+                  network: {
                     type: "string",
-                    description: "Stellar public key controlled by the wallet owner",
+                    description:
+                      "Select the sponsor account configured for this network. Defaults to the " +
+                      "server's configured default network.",
+                    example: "testnet",
+                  },
+                  workload: {
+                    type: "string",
+                    description:
+                      "Select the sponsor account dedicated to this workload. When omitted, the " +
+                      "network's default sponsor account is used.",
+                    example: "payroll",
+                  },
+                  tolerance: {
+                    type: "string",
+                    pattern: "^\\d+(\\.\\d+)?$",
+                    description:
+                      "Absolute tolerance, expressed as a decimal string in the native asset (XLM). " +
+                      "Differences whose absolute value is less than or equal to the tolerance are " +
+                      "reported as reconciled. Defaults to 0 (exact match required).",
+                    example: "0.0000001",
                   },
                 },
               },
@@ -642,144 +713,54 @@ export const openApiSpec = {
         },
         responses: {
           "200": {
-            description: "Wallet created successfully",
+            description: "Reconciliation report",
             content: {
               "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    address: { type: "string", example: "GAD7654..." },
-                    publicKey: { type: "string", example: "GAD7654..." },
-                  },
-                  required: ["address", "publicKey"],
-                },
+                schema: { $ref: "#/components/schemas/SponsorReconciliationReport" },
               },
             },
           },
+          "400": {
+            description:
+              "Invalid request body (malformed tolerance, unknown network or workload identifier)",
+          },
           "401": { description: "Missing or invalid tenant API key" },
+          "403": { description: "Caller is not an admin" },
           "429": { $ref: "#/components/responses/QuotaExceeded" },
+          "500": { description: "Internal sponsorship ledger could not be read" },
+          "502": {
+            description:
+              "Upstream Stellar network (Horizon) request failed; no partial report is returned",
+          },
+          "503": {
+            description:
+              "Sponsor account is not configured on this server, or no sponsor account is " +
+              "configured for the requested network/workload combination",
+          },
         },
       },
     },
-    "/wallet/{address}/transactions": {
-      get: {
-        summary: "Get Wallet Transaction History",
-        description:
-          "Retrieves the most recent Stellar transactions for a wallet from Horizon. Results are ordered newest first and can be paginated with cursor.",
-        parameters: [
-          {
-            name: "address",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            description: "Stellar public key address of the wallet.",
-          },
-          {
-            name: "limit",
-            in: "query",
-            required: false,
-            schema: { type: "integer", minimum: 1, maximum: 200, default: 20 },
-          },
-          {
-            name: "cursor",
-            in: "query",
-            required: false,
-            schema: { type: "string" },
-            description: "Horizon paging token from the previous response.",
-          },
-        ],
-        responses: {
-          "200": {
-            description: "Wallet transaction history",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    address: { type: "string" },
-                    transactions: { type: "array", items: { type: "object" } },
-                    nextCursor: { type: "string", nullable: true },
-                  },
-                  required: ["address", "transactions", "nextCursor"],
-                },
-              },
-            },
-          },
-          "400": { description: "Invalid wallet address or pagination parameter" },
-          "401": { description: "Missing or invalid tenant API key" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-        },
-      },
-    },
-    "/wallet/{address}/balance": {
-      get: {
-        summary: "Get Wallet Balance",
-        description:
-          "Retrieves the Stellar account balances for a wallet from Horizon, including native and trustline assets.",
-        parameters: [
-          {
-            name: "address",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            description: "Stellar public key address of the wallet.",
-          },
-        ],
-        responses: {
-          "200": {
-            description: "Wallet balances",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    address: { type: "string" },
-                    balances: { type: "array", items: { type: "object" } },
-                  },
-                  required: ["address", "balances"],
-                },
-              },
-            },
-          },
-          "400": { description: "Invalid wallet address" },
-          "401": { description: "Missing or invalid tenant API key" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-        },
-      },
-    },
-    "/policy": {
-      get: {
-        summary: "List All Policies",
-        description:
-          "Returns all active wallet policies configured in the policy engine. Protected by API key authentication.",
-        security: [{ bearerAuth: [] }],
-        responses: {
-          "200": {
-            description: "List of all configured policies",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    policies: {
-                      type: "array",
-                      items: { $ref: "#/components/schemas/Policy" },
-                    },
-                    count: { type: "integer", example: 3 },
-                  },
-                  required: ["policies", "count"],
-                },
-              },
-            },
-          },
-          "401": { description: "Missing or invalid tenant API key" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-        },
-      },
+    "/sponsor/top-up": {
       post: {
-        summary: "Create or Update Wallet Policy",
+        summary: "Sponsor Account Top-Up",
         description:
-          "Configures spend limit, velocity, allowlist, or blocklist policy rules for a specific wallet.",
+          "Records and submits a top-up transfer into a sponsor account. The request is idempotent: " +
+          "supplying an idempotencyKey guarantees that retries of the same request return the " +
+          "original result instead of creating a second transfer. " +
+          "Duplicate transfer detection additionally rejects a top-up whose transaction hash or " +
+          "source/destination/amount combination matches an already-recorded top-up, even when a " +
+          "different idempotency key is supplied. " +
+          "Requires admin RBAC; non-admin callers receive 403. " +
+          "When multiple sponsor accounts are configured, the top-up targets the account selected " +
+          "by the network and workload parameters; if neither is supplied the default sponsor " +
+          "account for the server's default network is used. " +
+          "Failure semantics: a replayed idempotency key with an identical payload returns 200 with " +
+          "the original result and idempotentReplay=true; a replayed idempotency key with a " +
+          "different payload returns 409; a duplicate transfer detected by hash or " +
+          "source/destination/amount matching returns 409 with code DUPLICATE_TRANSFER and the " +
+          "existing transfer reference; an unknown network/workload returns 400; an unconfigured " +
+          "sponsor account returns 503; a Horizon failure returns 502.",
+        security: [{ bearerAuth: [] }],
         requestBody: {
           required: true,
           content: {
@@ -787,389 +768,289 @@ export const openApiSpec = {
               schema: {
                 type: "object",
                 properties: {
-                  walletId: {
+                  idempotencyKey: {
                     type: "string",
-                    description: "Stellar public key address of the wallet.",
+                    minLength: 1,
+                    maxLength: 128,
+                    description:
+                      "Client-supplied idempotency key. Retries with the same key and an identical " +
+                      "payload return the original result; retries with the same key and a different " +
+                      "payload are rejected with 409.",
+                    example: "topup-2024-06-01-0001",
+                  },
+                  amount: {
+                    type: "string",
+                    pattern: "^\\d+(\\.\\d+)?$",
+                    description:
+                      "Top-up amount as a decimal string in the native asset (XLM). Must be greater than zero.",
+                    example: "100.0",
+                  },
+                  sourceAccount: {
+                    type: "string",
+                    description:
+                      "Stellar public key (G...) of the account funding the top-up.",
                     example: "GAD7654...",
                   },
-                  rules: {
-                    type: "array",
-                    items: {
-                      oneOf: [
-                        { $ref: "#/components/schemas/SpendLimitRule" },
-                        { $ref: "#/components/schemas/VelocityRule" },
-                        { $ref: "#/components/schemas/AllowlistRule" },
-                        { $ref: "#/components/schemas/BlocklistRule" },
-                        { $ref: "#/components/schemas/AssetAllowlistRule" },
-                      ],
-                    },
+                  transactionHash: {
+                    type: "string",
+                    description:
+                      "Optional Stellar transaction hash of an already-submitted top-up transfer. " +
+                      "When supplied, duplicate detection rejects a hash that has already been recorded.",
+                    example: "7f3b...",
+                  },
+                  network: {
+                    type: "string",
+                    description:
+                      "Select the sponsor account configured for this network. Defaults to the " +
+                      "server's configured default network.",
+                    example: "testnet",
+                  },
+                  workload: {
+                    type: "string",
+                    description:
+                      "Select the sponsor account dedicated to this workload. When omitted, the " +
+                      "network's default sponsor account is used.",
+                    example: "payroll",
                   },
                 },
-                required: ["walletId", "rules"],
+                required: ["idempotencyKey", "amount", "sourceAccount"],
+              },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description:
+              "Top-up recorded (or replayed from a previous identical request when idempotentReplay is true)",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/SponsorTopUpResult" },
+              },
+            },
+          },
+          "201": {
+            description: "Top-up recorded and submitted",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/SponsorTopUpResult" },
+              },
+            },
+          },
+          "400": {
+            description:
+              "Invalid request body (missing idempotencyKey, non-positive or malformed amount, " +
+              "malformed source account, or unknown network/workload identifier)",
+          },
+          "401": { description: "Missing or invalid tenant API key" },
+          "403": { description: "Caller is not an admin" },
+          "409": {
+            description:
+              "Idempotency conflict or duplicate transfer. code is IDEMPOTENCY_KEY_REUSED when the " +
+              "same idempotencyKey was previously used with a different payload, or " +
+              "DUPLICATE_TRANSFER when the transfer matches an already-recorded top-up.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    error: { type: "string", example: "Duplicate transfer detected" },
+                    code: {
+                      type: "string",
+                      enum: ["IDEMPOTENCY_KEY_REUSED", "DUPLICATE_TRANSFER"],
+                      example: "DUPLICATE_TRANSFER",
+                    },
+                    reason: {
+                      type: "string",
+                      description: "Human-readable explanation of the conflict.",
+                    },
+                    existingTransferId: {
+                      type: "string",
+                      description:
+                        "Identifier of the previously recorded transfer that caused the conflict, " +
+                        "when available.",
+                      example: "topup-2024-06-01-0001",
+                    },
+                  },
+                  required: ["error", "code", "reason"],
+                },
+              },
+            },
+          },
+          "429": { $ref: "#/components/responses/QuotaExceeded" },
+          "502": {
+            description:
+              "Upstream Stellar network (Horizon) request failed; the top-up is not recorded",
+          },
+          "503": {
+            description:
+              "Sponsor account is not configured on this server, or no sponsor account is " +
+              "configured for the requested network/workload combination",
+          },
+        },
+      },
+    },
+    "/sponsor/withdrawals": {
+      post: {
+        summary: "Request Sponsor Withdrawal",
+        description:
+          "Requests a withdrawal from a sponsor account. Withdrawals are subject to approval " +
+          "thresholds: withdrawals at or below the configured auto-approval threshold are approved " +
+          "immediately, while withdrawals above it require the configured number of distinct " +
+          "approver signatures before they can be executed. Every request, approval, rejection, " +
+          "and execution writes an immutable audit record. " +
+          "Requires admin RBAC; non-admin callers receive 403. " +
+          "When multiple sponsor accounts are configured, the withdrawal targets the account " +
+          "selected by the network and workload parameters; if neither is supplied the default " +
+          "sponsor account for the server's default network is used. " +
+          "Failure semantics: an amount that exceeds the sponsor account's available balance " +
+          "returns 422; an unknown network/workload returns 400; an unconfigured sponsor account " +
+          "returns 503; a Horizon failure returns 502.",
+        security: [{ bearerAuth: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  idempotencyKey: {
+                    type: "string",
+                    minLength: 1,
+                    maxLength: 128,
+                    description:
+                      "Client-supplied idempotency key. Retries with the same key and an identical " +
+                      "payload return the original withdrawal request.",
+                    example: "withdraw-2024-06-01-0001",
+                  },
+                  amount: {
+                    type: "string",
+                    pattern: "^\\d+(\\.\\d+)?$",
+                    description:
+                      "Withdrawal amount as a decimal string in the native asset (XLM). Must be greater than zero.",
+                    example: "250.0",
+                  },
+                  destinationAccount: {
+                    type: "string",
+                    description:
+                      "Stellar public key (G...) of the account receiving the withdrawal.",
+                    example: "GCB2...",
+                  },
+                  reason: {
+                    type: "string",
+                    maxLength: 512,
+                    description: "Operator-supplied justification recorded in the audit trail.",
+                    example: "Quarterly treasury sweep",
+                  },
+                  network: {
+                    type: "string",
+                    description:
+                      "Select the sponsor account configured for this network. Defaults to the " +
+                      "server's configured default network.",
+                    example: "testnet",
+                  },
+                  workload: {
+                    type: "string",
+                    description:
+                      "Select the sponsor account dedicated to this workload. When omitted, the " +
+                      "network's default sponsor account is used.",
+                    example: "payroll",
+                  },
+                },
+                required: ["idempotencyKey", "amount", "destinationAccount"],
               },
             },
           },
         },
         responses: {
           "201": {
-            description: "Policy created successfully",
+            description:
+              "Withdrawal request created. status is APPROVED when the amount is at or below the " +
+              "auto-approval threshold, otherwise PENDING_APPROVAL.",
             content: {
               "application/json": {
-                schema: { $ref: "#/components/schemas/Policy" },
+                schema: { $ref: "#/components/schemas/SponsorWithdrawal" },
               },
             },
           },
-          "401": { description: "Missing or invalid tenant API key" },
-          "409": { description: "A policy already exists for this wallet" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-        },
-      },
-    },
-    "/policy/import": {
-      post: {
-        summary: "Import Wallet Policy",
-        description:
-          "Imports a wallet policy from a JSON document previously produced by the export endpoint. " +
-          "The imported rules are validated against the rule schemas before being applied.",
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                properties: {
-                  walletId: {
-                    type: "string",
-                    description: "Stellar public key address of the wallet to import the policy for.",
-                    example: "GAD7654...",
-                  },
-                  rules: {
-                    type: "array",
-                    description: "Policy rules to validate and apply.",
-                    items: { type: "object" },
-                  },
-                },
-                required: ["walletId", "rules"],
-              },
-            },
-          },
-        },
-        responses: {
           "200": {
-            description: "Policy imported successfully",
+            description:
+              "Replayed withdrawal request (identical idempotency key and payload); the original " +
+              "withdrawal is returned with idempotentReplay=true.",
             content: {
               "application/json": {
-                schema: { $ref: "#/components/schemas/Policy" },
+                schema: { $ref: "#/components/schemas/SponsorWithdrawal" },
               },
             },
           },
-          "400": { description: "Invalid or unparseable policy document" },
+          "400": {
+            description:
+              "Invalid request body (missing idempotencyKey, non-positive or malformed amount, " +
+              "malformed destination account, or unknown network/workload identifier)",
+          },
           "401": { description: "Missing or invalid tenant API key" },
-          "422": { description: "Policy rules failed schema validation" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-        },
-      },
-    },
-    "/policy/templates": {
-      get: {
-        summary: "List Policy Templates",
-        description:
-          "Returns the built-in named policy templates (e.g. conservative, payroll, dapp-session) that can be applied to a wallet.",
-        responses: {
-          "200": {
-            description: "List of available policy templates",
+          "403": { description: "Caller is not an admin" },
+          "409": {
+            description:
+              "Idempotency conflict: the idempotencyKey was previously used with a different payload",
             content: {
               "application/json": {
                 schema: {
                   type: "object",
                   properties: {
-                    templates: {
-                      type: "array",
-                      items: {
-                        type: "object",
-                        properties: {
-                          name: { type: "string", example: "conservative" },
-                          description: { type: "string" },
-                          rules: { type: "array", items: { type: "object" } },
-                        },
-                        required: ["name", "rules"],
-                      },
-                    },
+                    error: { type: "string", example: "Idempotency key reused with a different payload" },
+                    code: { type: "string", enum: ["IDEMPOTENCY_KEY_REUSED"] },
+                    reason: { type: "string" },
                   },
-                  required: ["templates"],
+                  required: ["error", "code", "reason"],
                 },
               },
             },
           },
-          "401": { description: "Missing or invalid tenant API key" },
+          "422": {
+            description:
+              "Withdrawal amount exceeds the sponsor account's available balance or violates " +
+              "configured withdrawal limits",
+          },
           "429": { $ref: "#/components/responses/QuotaExceeded" },
-        },
-      },
-    },
-    "/policy/templates/{name}/apply": {
-      post: {
-        summary: "Apply Policy Template",
-        description:
-          "Applies a named policy template to a wallet, creating or replacing its policy. " +
-          "Template rules are validated against the rule schemas before being applied.",
-        parameters: [
-          {
-            name: "name",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            description: "Template name (e.g. conservative, payroll, dapp-session).",
-            example: "conservative",
+          "502": {
+            description:
+              "Upstream Stellar network (Horizon) request failed; the withdrawal is not recorded",
           },
-        ],
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                properties: {
-                  walletId: {
-                    type: "string",
-                    description: "Stellar public key address of the wallet to apply the template to.",
-                    example: "GAD7654...",
-                  },
-                },
-                required: ["walletId"],
-              },
-            },
+          "503": {
+            description:
+              "Sponsor account is not configured on this server, or no sponsor account is " +
+              "configured for the requested network/workload combination",
           },
-        },
-        responses: {
-          "200": {
-            description: "Template applied successfully",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/Policy" },
-              },
-            },
-          },
-          "400": { description: "Invalid request validation error" },
-          "401": { description: "Missing or invalid tenant API key" },
-          "404": { description: "Template not found" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-        },
-      },
-    },
-    "/policy/{walletId}": {
-      put: {
-        summary: "Update Wallet Policy",
-        description:
-          "Replaces the rules of an existing wallet policy. Each update creates an immutable policy version.",
-        parameters: [
-          {
-            name: "walletId",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            description: "Stellar public key address of the wallet.",
-          },
-        ],
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                properties: {
-                  walletId: {
-                    type: "string",
-                    description: "Must match the walletId in the URL.",
-                    example: "GAD7654...",
-                  },
-                  rules: {
-                    type: "array",
-                    items: {
-                      oneOf: [
-                        { $ref: "#/components/schemas/SpendLimitRule" },
-                        { $ref: "#/components/schemas/VelocityRule" },
-                        { $ref: "#/components/schemas/AllowlistRule" },
-                        { $ref: "#/components/schemas/AssetAllowlistRule" },
-                      ],
-                    },
-                  },
-                },
-                required: ["walletId", "rules"],
-              },
-            },
-          },
-        },
-        responses: {
-          "200": {
-            description: "Policy updated successfully",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/Policy" },
-              },
-            },
-          },
-          "401": { description: "Missing or invalid tenant API key" },
-          "404": { description: "No policy found for wallet" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
         },
       },
       get: {
-        summary: "Get Wallet Policy",
-        description: "Retrieves active policy rules for a given wallet address.",
-        parameters: [
-          {
-            name: "walletId",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            description: "Stellar public key address of the wallet.",
-          },
-        ],
-        responses: {
-          "200": {
-            description: "Wallet policy details",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/Policy" },
-              },
-            },
-          },
-          "401": { description: "Missing or invalid tenant API key" },
-          "404": { description: "No policy found for wallet" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-        },
-      },
-      delete: {
-        summary: "Delete Wallet Policy",
-        description: "Deletes the wallet policy and clears its in-memory tracking data.",
-        parameters: [
-          {
-            name: "walletId",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            description: "Stellar public key address of the wallet.",
-          },
-        ],
-        responses: {
-          "204": { description: "Policy deleted successfully" },
-          "401": { description: "Missing or invalid tenant API key" },
-          "404": { description: "No policy found for wallet" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-        },
-      },
-    },
-    "/policy/{walletId}/evaluate": {
-      post: {
-        summary: "Evaluate Transaction Against Policy (Dry Run)",
+        summary: "List Sponsor Withdrawals",
         description:
-          "Evaluates a transaction envelope XDR against the stored policy for a wallet and returns the decision " +
-          "and matched rule results without co-signing or recording velocity. This endpoint performs no state mutation.",
+          "Lists sponsor withdrawal requests with their current status and approval progress. " +
+          "Requires admin RBAC; non-admin callers receive 403. Results are ordered newest first " +
+          "and can be paginated with limit and offset.",
+        security: [{ bearerAuth: [] }],
         parameters: [
           {
-            name: "walletId",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            description: "Stellar public key address of the wallet.",
+            name: "limit",
+            in: "query",
+            required: false,
+            schema: { type: "integer", minimum: 1, maximum: 200, default: 50 },
+            description: "Maximum number of withdrawal entries to return.",
           },
-        ],
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                properties: {
-                  xdr: {
-                    type: "string",
-                    description: "Base64 encoded Stellar transaction envelope XDR to evaluate.",
-                    example: "AAAAAG...",
-                  },
-                },
-                required: ["xdr"],
-              },
-            },
-          },
-        },
-        responses: {
-          "200": {
-            description: "Evaluation result (no cosigning or state mutation performed)",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    approved: {
-                      type: "boolean",
-                      description: "Whether the transaction would be approved by the policy.",
-                      example: true,
-                    },
-                    reason: {
-                      type: "string",
-                      description: "Human-readable explanation of the decision.",
-                      example: "Transaction approved by policy rules",
-                    },
-                    results: {
-                      type: "array",
-                      description: "Per-rule evaluation results.",
-                      items: { $ref: "#/components/schemas/RuleEvaluationResult" },
-                    },
-                  },
-                  required: ["approved", "results"],
-                },
-              },
-            },
-          },
-          "400": { description: "Invalid request or malformed XDR" },
-          "401": { description: "Missing or invalid tenant API key" },
-          "404": { description: "No policy found for wallet" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-        },
-      },
-    },
-    "/policy/{walletId}/export": {
-      get: {
-        summary: "Export Wallet Policy",
-        description:
-          "Exports the wallet policy as a JSON document that can be re-imported via POST /policy/import.",
-        parameters: [
           {
-            name: "walletId",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            description: "Stellar public key address of the wallet.",
+            name: "offset",
+            in: "query",
+            required: false,
+            schema: { type: "integer", minimum: 0, default: 0 },
+            description: "Number of withdrawal entries to skip for pagination.",
           },
-        ],
-        responses: {
-          "200": {
-            description: "Exported policy document",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    walletId: { type: "string", example: "GAD7654..." },
-                    rules: { type: "array", items: { type: "object" } },
-                    exportedAt: { type: "string", format: "date-time" },
-                  },
-                  required: ["walletId", "rules"],
-                },
-              },
-            },
-          },
-          "401": { description: "Missing or invalid tenant API key" },
-          "404": { description: "No policy found for wallet" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-        },
-      },
-    },
-    "/policy/{id}/versions": {
-      get: {
-        summary: "List Policy Versions",
-        description:
-          "Returns the immutable version history for a policy, including the author and timestamp of each change.",
-        parameters: [
           {
-            name: "
+            name: "status",
+            in: "query",
+            required: false,
+            schema: {
+              type: "string",
+              enum: ["PENDING_APPROVAL", "APPROVED", "REJECTED", "EXECUTED", "FAILED"],
+            },
+            description

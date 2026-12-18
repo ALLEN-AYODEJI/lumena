@@ -627,3 +627,145 @@ export type { TransactionTrackingState } from "./tracking.js";
  * ```
  */
 export type { TransactionTrackingEvent } from "./tracking.js";
+
+/**
+ * Configuration for a sponsor account bound to a network and workload.
+ *
+ * @example
+ * ```ts
+ * const account: SponsorAccountConfig = {
+ *   id: "sponsor-testnet-payments",
+ *   publicKey: "G...",
+ *   network: "testnet",
+ *   workload: "payments",
+ * };
+ * ```
+ */
+export type { SponsorAccountConfig } from "./sponsor.js";
+
+/**
+ * Configuration for resolving sponsor accounts by network and workload.
+ *
+ * @example
+ * ```ts
+ * const config: SponsorAccountRegistryConfig = {
+ *   accounts: [sponsorAccount],
+ *   defaultAccountId: "sponsor-testnet-payments",
+ * };
+ * ```
+ */
+export type { SponsorAccountRegistryConfig } from "./sponsor.js";
+
+/**
+ * Result of reconciling a sponsor balance against internal sponsorship records.
+ *
+ * @example
+ * ```ts
+ * const result: SponsorReconciliationResult = {
+ *   sponsorId: "sponsor-testnet-payments",
+ *   onChainBalance: "1000",
+ *   recordedBalance: "1000",
+ *   difference: "0",
+ *   status: "matched",
+ * };
+ * ```
+ */
+export type { SponsorReconciliationResult } from "./sponsor.js";
+
+/**
+ * Configuration for sponsor balance reconciliation.
+ *
+ * @example
+ * ```ts
+ * const config: SponsorReconciliationConfig = {
+ *   tolerance: "0",
+ *   failOnMismatch: true,
+ * };
+ * ```
+ */
+export type { SponsorReconciliationConfig } from "./sponsor.js";
+
+/**
+ * Record of a sponsor top-up operation, used for idempotency.
+ *
+ * @example
+ * ```ts
+ * const record: SponsorTopUpRecord = {
+ *   idempotencyKey: "topup-123",
+ *   sponsorId: "sponsor-testnet-payments",
+ *   amount: "100",
+ *   transactionHash: "abc123...",
+ *   createdAt: Date.now(),
+ * };
+ * ```
+ */
+export type { SponsorTopUpRecord } from "./sponsor.js";
+
+/**
+ * Result of a sponsor top-up request.
+ *
+ * @example
+ * ```ts
+ * const result: SponsorTopUpResult = {
+ *   status: "completed",
+ *   record: topUpRecord,
+ * };
+ * ```
+ */
+export type { SponsorTopUpResult } from "./sponsor.js";
+
+/**
+ * Configuration for sponsor top-up idempotency and duplicate detection.
+ *
+ * @example
+ * ```ts
+ * const config: SponsorTopUpConfig = {
+ *   idempotencyWindowMs: 86_400_000,
+ *   rejectDuplicateTransfers: true,
+ * };
+ * ```
+ */
+export type { SponsorTopUpConfig } from "./sponsor.js";
+
+/**
+ * Configuration for sponsor withdrawal approval thresholds.
+ *
+ * @example
+ * ```ts
+ * const config: SponsorWithdrawalThresholds = {
+ *   requireApprovalAbove: "1000",
+ *   requiredApprovals: 2,
+ * };
+ * ```
+ */
+export type { SponsorWithdrawalThresholds } from "./sponsor.js";
+
+/**
+ * Audit record for a sponsor withdrawal request.
+ *
+ * @example
+ * ```ts
+ * const record: SponsorWithdrawalAuditRecord = {
+ *   id: "wd_123",
+ *   sponsorId: "sponsor-testnet-payments",
+ *   amount: "500",
+ *   approvals: ["G..."],
+ *   status: "pending",
+ *   createdAt: Date.now(),
+ * };
+ * ```
+ */
+export type { SponsorWithdrawalAuditRecord } from "./sponsor.js";
+
+/**
+ * Result of a sponsor withdrawal request.
+ *
+ * @example
+ * ```ts
+ * const result: SponsorWithdrawalResult = {
+ *   status: "approved",
+ *   record: withdrawalRecord,
+ * };
+ * ```
+ */
+export type { SponsorWithdrawalResult } from "./sponsor.js";

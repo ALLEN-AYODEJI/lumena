@@ -62,6 +62,68 @@ export interface SequenceAllocatorOptions {
   reservationTtlMs: number;
   /** Maximum number of candidate slots tried before giving up. Default 64. */
   maxAttempts?: number;
+  /**
+   * Optional network identifier used to scope the allocator's keys. When
+   * omitted, keys are derived exactly as before (no network segment), which
+   * preserves the single-account default behavior.
+   */
+  network?: string;
+  /**
+   * Optional workload identifier used to scope the allocator's keys. When
+   * omitted, keys are derived exactly as before (no workload segment).
+   */
+  workload?: string;
+  /**
+   * Optional sponsor account identifier. When supplied, it is validated and
+   * used as the default owner for {@link SequenceAllocator.reserve} calls that
+   * do not pass an explicit account.
+   */
+  account?: string;
+}
+
+/** Allowed characters for network, workload and account identifiers. */
+const IDENTIFIER_PATTERN = /^[A-Za-z0-9._:-]+$/;
+
+/**
+ * Validates an identifier used to scope allocator keys or to identify a
+ * sponsor account. Rejects empty values and values containing characters that
+ * could collide with the key layout (notably `:` and whitespace).
+ */
+export function validateSequenceIdentifier(
+  name: string,
+  value: string,
+): string {
+  if (typeof value !== "string" || value.length === 0) {
+    throw new Error(`Invalid ${name}: value must be a non-empty string`);
+  }
+  if (!IDENTIFIER_PATTERN.test(value)) {
+    throw new Error(
+      `Invalid ${name}: "${value}" must match ${IDENTIFIER_PATTERN.source}`,
+    );
+  }
+  return value;
+}
+
+/**
+ * Derives the Redis key prefix for a sponsor account scoped by network and
+ * workload. When neither `network` nor `workload` is supplied the base key is
+ * returned unchanged, preserving backwards-compatible single-account keys.
+ */
+export function deriveSequenceAllocatorKey(
+  baseKey: string,
+  scope: { network?: string; workload?: string; account?: string } = {},
+): string {
+  const parts: string[] = [baseKey];
+  if (scope.network !== undefined) {
+    parts.push(validateSequenceIdentifier("network", scope.network));
+  }
+  if (scope.workload !== undefined) {
+    parts.push(validateSequenceIdentifier("workload", scope.workload));
+  }
+  if (scope.account !== undefined) {
+    parts.push(validateSequenceIdentifier("account", scope.account));
+  }
+  return parts.join(":");
 }
 
 /**
@@ -81,13 +143,22 @@ export class SequenceAllocator {
   private readonly startSequence: bigint;
   private readonly reservationTtlMs: number;
   private readonly maxAttempts: number;
+  private readonly defaultAccount: string;
 
   constructor(opts: SequenceAllocatorOptions) {
     this.redis = opts.redis;
-    this.key = opts.key;
+    this.key = deriveSequenceAllocatorKey(opts.key, {
+      network: opts.network,
+      workload: opts.workload,
+      account: opts.account,
+    });
     this.startSequence = BigInt(opts.startSequence);
     this.reservationTtlMs = opts.reservationTtlMs;
     this.maxAttempts = opts.maxAttempts ?? 64;
+    this.defaultAccount =
+      opts.account !== undefined
+        ? validateSequenceIdentifier("account", opts.account)
+        : "";
   }
 
   /**
@@ -97,7 +168,10 @@ export class SequenceAllocator {
    * and must be released or committed by the caller. If the caller crashes,
    * {@link SequenceAllocator.rollbackExpired} reclaims the slot later.
    */
-  async reserve(account: string = ""): Promise<SequenceReservation> {
+  async reserve(account: string = this.defaultAccount): Promise<SequenceReservation> {
+    if (account !== "") {
+      validateSequenceIdentifier("account", account);
+    }
     for (let attempt = 0; attempt < this.maxAttempts; attempt++) {
       const slot = await this.redis.incr(this.seqKey);
       const sequence = this.sequenceForSlot(slot);
@@ -177,6 +251,9 @@ export class SequenceAllocator {
    * and is used when a submission fails with `txBAD_SEQ`.
    */
   async rollback(account: string, sequence: string): Promise<void> {
+    if (account !== "") {
+      validateSequenceIdentifier("account", account);
+    }
     const slot = this.slotForSequence(sequence);
     if (slot === undefined) return;
 

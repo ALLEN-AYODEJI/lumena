@@ -208,3 +208,52 @@ model WebhookDelivery {
   @@index([nextRetryAt])
   @@map("webhook_deliveries")
 }
+
+/// A sponsor top-up record used to enforce idempotency and detect duplicate
+/// transfers. The `idempotencyKey` is unique so retried requests return the
+/// original result, and `transferHash` fingerprints the on-chain transfer so
+/// duplicate submissions can be detected across workloads.
+model SponsorTopUp {
+  id               String   @id @default(uuid())
+  idempotencyKey   String   @unique
+  network          String   @default("testnet")
+  workload         String?
+  sponsorPublicKey String
+  amountStroops    BigInt
+  destination      String
+  transferHash     String?
+  status           String   @default("pending")
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  @@index([network])
+  @@index([sponsorPublicKey])
+  @@index([transferHash])
+  @@index([status])
+  @@index([createdAt])
+  @@map("sponsor_topups")
+}
+
+/// Immutable audit record for sponsor withdrawal requests, capturing the
+/// approval set and outcome for threshold enforcement and compliance review.
+model SponsorWithdrawalAudit {
+  id               String   @id @default(uuid())
+  withdrawalId     String
+  sponsorPublicKey String
+  network          String   @default("testnet")
+  workload         String?
+  amountStroops    BigInt
+  destination      String
+  requestedBy      String
+  approvals        Json     @default("[]")
+  status           String   @default("pending")
+  reason           String?
+  createdAt        DateTime @default(now())
+
+  @@index([withdrawalId])
+  @@index([sponsorPublicKey])
+  @@index([network])
+  @@index([status])
+  @@index([createdAt])
+  @@map("sponsor_withdrawal_audits")
+}

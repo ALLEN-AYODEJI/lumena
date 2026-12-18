@@ -224,4 +224,142 @@ describe("SponsorMonitorService Unit Tests", () => {
       expect(alerts).toEqual([{ publicKey: accounts[0].publicKey, balance: 5, draining: true }]);
     });
   });
+
+  describe("periodic reconciliation", () => {
+    const account = {
+      publicKey: "GSPONSORRECONCILE000000000000000000000000000000000000000",
+      weight: 1,
+    };
+
+    function makeClient(balances: Record<string, string>) {
+      return {
+        horizon: {
+          loadAccount: vi.fn().mockImplementation((publicKey: string) =>
+            Promise.resolve({
+              balances: [{ asset_type: "native", balance: balances[publicKey] }],
+            }),
+          ),
+        },
+      } as unknown as StellarClient;
+    }
+
+    it("produces no discrepancy when balances match internal records", async () => {
+      const client = makeClient({ [account.publicKey]: "100.0000000" });
+      const onDiscrepancy = vi.fn();
+
+      const monitor = new SponsorMonitorService({
+        client,
+        sponsorAccounts: [account],
+        minBalanceXlm: 50,
+        onDiscrepancy,
+      });
+
+      const result = await monitor.reconcileBalances({
+        [account.publicKey]: 100,
+      });
+
+      expect(result.discrepancies).toHaveLength(0);
+      expect(onDiscrepancy).not.toHaveBeenCalled();
+    });
+
+    it("emits typed discrepancy alerts when balances mismatch internal records", async () => {
+      const client = makeClient({ [account.publicKey]: "80.0000000" });
+      const discrepancies: Array<{
+        publicKey: string;
+        expected: number;
+        actual: number;
+        difference: number;
+      }> = [];
+
+      const monitor = new SponsorMonitorService({
+        client,
+        sponsorAccounts: [account],
+        minBalanceXlm: 50,
+        onDiscrepancy: (discrepancy) => {
+          discrepancies.push(discrepancy);
+        },
+      });
+
+      const result = await monitor.reconcileBalances({
+        [account.publicKey]: 100,
+      });
+
+      expect(result.discrepancies).toHaveLength(1);
+      expect(discrepancies).toEqual([
+        {
+          publicKey: account.publicKey,
+          expected: 100,
+          actual: 80,
+          difference: -20,
+        },
+      ]);
+    });
+
+    it("logs reconciliation failures without stopping monitoring", async () => {
+      const client = {
+        horizon: {
+          loadAccount: vi.fn().mockRejectedValue(new Error("horizon unavailable")),
+        },
+      } as unknown as StellarClient;
+
+      const onError = vi.fn();
+
+      const monitor = new SponsorMonitorService({
+        client,
+        sponsorAccounts: [account],
+        minBalanceXlm: 50,
+        onError,
+      });
+
+      monitor.start();
+      expect(monitor.isRunning).toBe(true);
+
+      const result = await monitor.reconcileBalances({
+        [account.publicKey]: 100,
+      });
+
+      expect(result.discrepancies).toHaveLength(0);
+      expect(result.errors).toHaveLength(1);
+      expect(result.errors[0]).toMatchObject({ publicKey: account.publicKey });
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(monitor.isRunning).toBe(true);
+
+      monitor.stop();
+    });
+
+    it("runs reconciliation per configured account", async () => {
+      const secondAccount = {
+        publicKey: "GSPONSORRECONCILE2_00000000000000000000000000000000000000",
+        weight: 1,
+      };
+
+      const client = makeClient({
+        [account.publicKey]: "100.0000000",
+        [secondAccount.publicKey]: "40.0000000",
+      });
+
+      const monitor = new SponsorMonitorService({
+        client,
+        sponsorAccounts: [account, secondAccount],
+        minBalanceXlm: 50,
+      });
+
+      const result = await monitor.reconcileBalances({
+        [account.publicKey]: 100,
+        [secondAccount.publicKey]: 50,
+      });
+
+      expect(client.horizon.loadAccount).toHaveBeenCalledTimes(2);
+      expect(client.horizon.loadAccount).toHaveBeenCalledWith(account.publicKey);
+      expect(client.horizon.loadAccount).toHaveBeenCalledWith(secondAccount.publicKey);
+      expect(result.discrepancies).toEqual([
+        {
+          publicKey: secondAccount.publicKey,
+          expected: 50,
+          actual: 40,
+          difference: -10,
+        },
+      ]);
+    });
+  });
 });

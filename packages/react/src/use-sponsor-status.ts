@@ -15,6 +15,10 @@ export interface UseSponsorStatusOptions {
   baseUrl?: string;
   /** Optional fetch implementation override (useful for tests). */
   fetcher?: typeof fetch;
+  /** Optional network identifier used to select the sponsor account. */
+  network?: string;
+  /** Optional workload identifier used to select the sponsor account. */
+  workload?: string;
 }
 
 export interface UseSponsorStatusResult {
@@ -33,12 +37,19 @@ export function useSponsorStatus(
     pollInterval = DEFAULT_POLL_INTERVAL,
     baseUrl = "",
     fetcher,
+    network,
+    workload,
   } = options;
 
   const fetchStatus = useCallback(
     async (_signal: AbortSignal): Promise<SponsorStatus> => {
       const doFetch = fetcher ?? fetch;
-      const response = await doFetch(`${baseUrl}/sponsor/status`, { signal: _signal });
+      const params = new URLSearchParams();
+      if (network) params.set("network", network);
+      if (workload) params.set("workload", workload);
+      const query = params.toString();
+      const url = `${baseUrl}/sponsor/status${query ? `?${query}` : ""}`;
+      const response = await doFetch(url, { signal: _signal });
       if (!response.ok) {
         throw new Error(
           `Failed to fetch sponsor status: ${response.status} ${response.statusText}`,
@@ -46,7 +57,7 @@ export function useSponsorStatus(
       }
       return (await response.json()) as SponsorStatus;
     },
-    [baseUrl, fetcher],
+    [baseUrl, fetcher, network, workload],
   );
 
   const { data, isLoading, error, refetch } = useAsyncResource({

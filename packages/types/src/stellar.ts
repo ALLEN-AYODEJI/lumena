@@ -216,3 +216,418 @@ export interface HorizonFailoverOptions {
    */
   cooldownMs?: number;
 }
+
+/**
+ * Identifier for a workload that consumes sponsor funds.
+ *
+ * @remarks
+ * Workloads are free-form, caller-defined labels (for example `"payments"`,
+ * `"onboarding"`, or `"batch-payouts"`). They are used together with a
+ * {@link StellarNetwork} to select the sponsor account that should fund a
+ * given operation.
+ *
+ * @example
+ * ```ts
+ * const workload: SponsorWorkload = "payments";
+ * ```
+ */
+export type SponsorWorkload = string;
+
+/**
+ * Configuration for a single sponsor account.
+ *
+ * @remarks
+ * A sponsor account funds transaction fees and reserves on behalf of
+ * workloads. The `publicKey` is the Stellar account ID of the sponsor.
+ *
+ * @example
+ * ```ts
+ * const account: SponsorAccountConfig = {
+ *   publicKey: "GABCD...XYZ",
+ *   label: "primary-testnet-sponsor",
+ * };
+ * ```
+ */
+export interface SponsorAccountConfig {
+  /**
+   * The Stellar public key (account ID) of the sponsor account.
+   */
+  publicKey: string;
+
+  /**
+   * Optional human-readable label used in logs and audit records.
+   */
+  label?: string;
+
+  /**
+   * Optional workloads this account is allowed to fund. When omitted, the
+   * account is eligible for any workload on its network.
+   */
+  workloads?: SponsorWorkload[];
+
+  /**
+   * Optional secret key used for signing. Should only be provided in trusted
+   * server-side configuration and never logged.
+   */
+  secretKey?: string;
+}
+
+/**
+ * Sponsor configuration scoped to a single network.
+ *
+ * @example
+ * ```ts
+ * const config: SponsorNetworkConfig = {
+ *   network: "testnet",
+ *   accounts: [{ publicKey: "GABCD...XYZ" }],
+ * };
+ * ```
+ */
+export interface SponsorNetworkConfig {
+  /**
+   * The network these sponsor accounts belong to.
+   */
+  network: StellarNetwork;
+
+  /**
+   * Sponsor accounts available on this network.
+   */
+  accounts: SponsorAccountConfig[];
+
+  /**
+   * Optional default account (by public key) used when no workload-specific
+   * account matches.
+   */
+  defaultAccount?: string;
+}
+
+/**
+ * Multi-account sponsor configuration keyed by network and workload.
+ *
+ * @remarks
+ * Backwards compatible with single-account setups: when `accounts` is omitted
+ * or empty, callers fall back to the legacy single sponsor account.
+ *
+ * @example
+ * ```ts
+ * const config: SponsorConfig = {
+ *   networks: {
+ *     testnet: {
+ *       network: "testnet",
+ *       accounts: [{ publicKey: "GABCD...XYZ", workloads: ["payments"] }],
+ *     },
+ *   },
+ * };
+ * ```
+ */
+export interface SponsorConfig {
+  /**
+   * Sponsor accounts grouped by network.
+   */
+  networks: Partial<Record<StellarNetwork, SponsorNetworkConfig>>;
+
+  /**
+   * Optional legacy single sponsor public key, used when no network-specific
+   * account is configured.
+   */
+  publicKey?: string;
+
+  /**
+   * Optional legacy single sponsor secret key.
+   */
+  secretKey?: string;
+}
+
+/**
+ * A single discrepancy found while reconciling a sponsor balance against
+ * internal sponsorship records.
+ *
+ * @remarks
+ * - `"missing-record"` — on-chain balance exceeds recorded sponsorship, or a
+ *   transfer has no matching internal record.
+ * - `"missing-transfer"` — an internal record has no matching on-chain
+ *   transfer.
+ * - `"amount-mismatch"` — a matching record and transfer disagree on amount.
+ * - `"balance-mismatch"` — the aggregate on-chain balance disagrees with the
+ *   aggregate of internal records.
+ */
+export type SponsorReconciliationDiscrepancyKind =
+  | "missing-record"
+  | "missing-transfer"
+  | "amount-mismatch"
+  | "balance-mismatch";
+
+/**
+ * A single reconciliation discrepancy.
+ *
+ * @example
+ * ```ts
+ * const discrepancy: SponsorReconciliationDiscrepancy = {
+ *   kind: "amount-mismatch",
+ *   expected: "100.0000000",
+ *   actual: "90.0000000",
+ *   reference: "tx-abc123",
+ * };
+ * ```
+ */
+export interface SponsorReconciliationDiscrepancy {
+  /**
+   * The category of discrepancy.
+   */
+  kind: SponsorReconciliationDiscrepancyKind;
+
+  /**
+   * The expected amount (from internal records) as a decimal string, when
+   * applicable.
+   */
+  expected?: string;
+
+  /**
+   * The actual amount (from the network) as a decimal string, when applicable.
+   */
+  actual?: string;
+
+  /**
+   * An optional reference such as a transaction hash or record ID.
+   */
+  reference?: string;
+
+  /**
+   * Optional human-readable description of the discrepancy.
+   */
+  message?: string;
+}
+
+/**
+ * The result of reconciling a sponsor balance against internal records.
+ *
+ * @example
+ * ```ts
+ * const result: SponsorReconciliationResult = {
+ *   network: "testnet",
+ *   publicKey: "GABCD...XYZ",
+ *   reconciled: true,
+ *   discrepancies: [],
+ * };
+ * ```
+ */
+export interface SponsorReconciliationResult {
+  /**
+   * The network the reconciliation ran against.
+   */
+  network: StellarNetwork;
+
+  /**
+   * The sponsor account public key that was reconciled.
+   */
+  publicKey: string;
+
+  /**
+   * Whether the on-chain balance matched the internal records with no
+   * discrepancies.
+   */
+  reconciled: boolean;
+
+  /**
+   * The on-chain balance observed, as a decimal string, when available.
+   */
+  onChainBalance?: string;
+
+  /**
+   * The balance derived from internal records, as a decimal string, when
+   * available.
+   */
+  recordedBalance?: string;
+
+  /**
+   * The discrepancies found. Empty when {@link SponsorReconciliationResult.reconciled}
+   * is `true`.
+   */
+  discrepancies: SponsorReconciliationDiscrepancy[];
+}
+
+/**
+ * The outcome of a sponsor top-up request with idempotency handling.
+ *
+ * @remarks
+ * - `"applied"` — the top-up was executed and recorded.
+ * - `"duplicate"` — the idempotency key was already used; no new transfer was
+ *   submitted.
+ * - `"duplicate-transfer"` — a transfer with the same source, destination,
+ *   and amount was already detected; no new transfer was submitted.
+ * - `"rejected"` — the request was rejected (e.g. invalid input).
+ */
+export type SponsorTopUpStatus =
+  | "applied"
+  | "duplicate"
+  | "duplicate-transfer"
+  | "rejected";
+
+/**
+ * The result of a sponsor top-up request.
+ *
+ * @example
+ * ```ts
+ * const result: SponsorTopUpResult = {
+ *   status: "applied",
+ *   idempotencyKey: "topup-123",
+ *   transactionHash: "abc123...",
+ * };
+ * ```
+ */
+export interface SponsorTopUpResult {
+  /**
+   * The outcome of the top-up request.
+   */
+  status: SponsorTopUpStatus;
+
+  /**
+   * The idempotency key supplied by the caller, when provided.
+   */
+  idempotencyKey?: string;
+
+  /**
+   * The transaction hash of the submitted transfer, when one was submitted.
+   */
+  transactionHash?: string;
+
+  /**
+   * The amount transferred, as a decimal string, when applicable.
+   */
+  amount?: string;
+
+  /**
+   * An optional error message when {@link SponsorTopUpResult.status} is
+   * `"rejected"`.
+   */
+  error?: string;
+}
+
+/**
+ * The outcome of a sponsor withdrawal request subject to approval thresholds.
+ *
+ * @remarks
+ * - `"approved"` — the withdrawal met the approval threshold and was executed.
+ * - `"pending-approval"` — the withdrawal requires additional approvals before
+ *   it can be executed.
+ * - `"rejected"` — the withdrawal was rejected (e.g. invalid input or policy).
+ */
+export type SponsorWithdrawalStatus =
+  | "approved"
+  | "pending-approval"
+  | "rejected";
+
+/**
+ * An audit record for a sponsor withdrawal request.
+ *
+ * @example
+ * ```ts
+ * const record: SponsorWithdrawalAuditRecord = {
+ *   id: "wd-123",
+ *   network: "testnet",
+ *   publicKey: "GABCD...XYZ",
+ *   amount: "50.0000000",
+ *   destination: "GDEST...ABC",
+ *   approvals: ["GAPPROVER...1"],
+ *   requiredApprovals: 2,
+ *   status: "pending-approval",
+ *   createdAt: "2024-01-01T00:00:00.000Z",
+ * };
+ * ```
+ */
+export interface SponsorWithdrawalAuditRecord {
+  /**
+   * A unique identifier for the withdrawal request.
+   */
+  id: string;
+
+  /**
+   * The network the withdrawal applies to.
+   */
+  network: StellarNetwork;
+
+  /**
+   * The sponsor account public key the withdrawal is drawn from.
+   */
+  publicKey: string;
+
+  /**
+   * The withdrawal amount as a decimal string.
+   */
+  amount: string;
+
+  /**
+   * The destination account public key.
+   */
+  destination: string;
+
+  /**
+   * Public keys of approvers who have approved this withdrawal.
+   */
+  approvals: string[];
+
+  /**
+   * The number of approvals required before the withdrawal can execute.
+   */
+  requiredApprovals: number;
+
+  /**
+   * The current status of the withdrawal request.
+   */
+  status: SponsorWithdrawalStatus;
+
+  /**
+   * The transaction hash, present once the withdrawal has been executed.
+   */
+  transactionHash?: string;
+
+  /**
+   * An optional error message when {@link SponsorWithdrawalAuditRecord.status}
+   * is `"rejected"`.
+   */
+  error?: string;
+
+  /**
+   * ISO-8601 timestamp of when the request was created.
+   */
+  createdAt: string;
+
+  /**
+   * ISO-8601 timestamp of when the request was last updated, when applicable.
+   */
+  updatedAt?: string;
+}
+
+/**
+ * The result of a sponsor withdrawal request.
+ *
+ * @example
+ * ```ts
+ * const result: SponsorWithdrawalResult = {
+ *   status: "pending-approval",
+ *   record: auditRecord,
+ * };
+ * ```
+ */
+export interface SponsorWithdrawalResult {
+  /**
+   * The outcome of the withdrawal request.
+   */
+  status: SponsorWithdrawalStatus;
+
+  /**
+   * The audit record associated with the request.
+   */
+  record: SponsorWithdrawalAuditRecord;
+
+  /**
+   * The transaction hash, present once the withdrawal has been executed.
+   */
+  transactionHash?: string;
+
+  /**
+   * An optional error message when {@link SponsorWithdrawalResult.status} is
+   * `"rejected"`.
+   */
+  error?: string;
+}

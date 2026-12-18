@@ -51,6 +51,41 @@ export interface IdempotencyOptions {
   pollIntervalMs?: number;
   /** Maximum time (ms) to await an in-flight request before giving up. Defaults to 30s. */
   maxWaitMs?: number;
+  /**
+   * Extracts the idempotency key for a request. When omitted, the key is read
+   * from the configured header (`headerName`). Returning `undefined` or an
+   * empty string causes the request to pass through without idempotency
+   * handling. Useful for routes (e.g. sponsor top-ups) that carry the key in
+   * the request body.
+   */
+  getKey?: (req: Request) => string | undefined | null;
+  /**
+   * Optional hook invoked when a duplicate transfer fingerprint is detected
+   * for a *different* idempotency key. Receives the conflicting fingerprint
+   * and the key that originally recorded it. Defaults to rejecting the
+   * request with HTTP 409 (`DUPLICATE_TRANSFER`).
+   */
+  onDuplicateTransfer?: (info: DuplicateTransferInfo) => void;
+  /**
+   * When true, records a transfer fingerprint alongside the idempotency record
+   * so duplicate transfers submitted under different idempotency keys can be
+   * detected. Defaults to false to preserve existing behaviour.
+   */
+  detectDuplicateTransfers?: boolean;
+  /** Key prefix used for transfer fingerprint records. Defaults to `transfer:`. */
+  transferKeyPrefix?: string;
+}
+
+/** Information about a duplicate transfer detected across idempotency keys. */
+export interface DuplicateTransferInfo {
+  /** Fingerprint of the transfer payload that was already recorded. */
+  fingerprint: string;
+  /** Idempotency key that originally recorded the transfer. */
+  originalKey: string;
+  /** Idempotency key of the duplicate request. */
+  duplicateKey: string;
+  /** Request path associated with the duplicate. */
+  path: string;
 }
 
 /**
@@ -78,6 +113,7 @@ const DEFAULT_HEADER_NAME = 'Idempotency-Key';
 const DEFAULT_KEY_PREFIX = 'idempotency:';
 const DEFAULT_POLL_INTERVAL_MS = 100;
 const DEFAULT_MAX_WAIT_MS = 30_000;
+const DEFAULT_TRANSFER_KEY_PREFIX = 'transfer:';
 
 /**
  * Resolves the configured TTL in seconds from the explicit option, falling
@@ -277,6 +313,55 @@ function sendConflict(res: Response): void {
   });
 }
 
+function sendDuplicateTransfer(res: Response): void {
+  res.status(409).json({
+    error: 'Duplicate transfer detected for a different idempotency key',
+    code: 'DUPLICATE_TRANSFER',
+  });
+}
+
+/**
+ * Computes a stable transfer fingerprint for a request payload. Used to detect
+ * duplicate sponsor top-up transfers submitted under different idempotency
+ * keys. The fingerprint is derived from the method, path, and canonical body.
+ */
+export function computeTransferFingerprint(req: Request): string {
+  return computeFingerprint(req);
+}
+
+/**
+ * Checks whether a transfer fingerprint has already been recorded under a
+ * different idempotency key. Returns the original key when a duplicate is
+ * found, otherwise `null`.
+ */
+export async function findDuplicateTransfer(
+  store: IdempotencyStore,
+  fingerprint: string,
+  idempotencyKey: string,
+  transferKeyPrefix = DEFAULT_TRANSFER_KEY_PREFIX
+): Promise<string | null> {
+  const existing = await store.get(`${transferKeyPrefix}${fingerprint}`);
+  if (!existing) {
+    return null;
+  }
+  return existing === idempotencyKey ? null : existing;
+}
+
+/**
+ * Records a transfer fingerprint against the idempotency key that produced it.
+ * Uses `SET NX` so the first writer wins; returns `true` when the record was
+ * created, `false` when a record already existed.
+ */
+export async function recordTransferFingerprint(
+  store: IdempotencyStore,
+  fingerprint: string,
+  idempotencyKey: string,
+  ttlMs: number,
+  transferKeyPrefix = DEFAULT_TRANSFER_KEY_PREFIX
+): Promise<boolean> {
+  return store.set(`${transferKeyPrefix}${fingerprint}`, idempotencyKey, ttlMs, true);
+}
+
 /**
  * Captures the response status, headers, and body written by the downstream
  * handler so they can be persisted and replayed for subsequent requests.
@@ -374,6 +459,14 @@ function captureResponse(res: Response): { restore: () => void; get: () => Captu
  * - Conflict behaviour: reusing a key with a *different* payload (fingerprint)
  *   is rejected with HTTP 422 (`IDEMPOTENCY_KEY_MISMATCH`). Reusing a key with
  *   the *same* payload replays the stored response (with `Idempotent-Replayed: true`).
+ * - Key extraction: by default the key is read from the `Idempotency-Key`
+ *   header. Supply `getKey` to read it from elsewhere (e.g. a body field on
+ *   sponsor top-up routes). Requests without a key pass through untouched.
+ * - Duplicate transfers: when `detectDuplicateTransfers` is enabled, a transfer
+ *   fingerprint (method + path + body hash) is recorded alongside the
+ *   idempotency record. A request carrying the same fingerprint under a
+ *   *different* idempotency key is rejected with HTTP 409 (`DUPLICATE_TRANSFER`)
+ *   unless `onDuplicateTransfer` handles it. Disabled by default.
  */
 export function idempotency(options: IdempotencyOptions): RequestHandler {
   const {
@@ -382,6 +475,10 @@ export function idempotency(options: IdempotencyOptions): RequestHandler {
     keyPrefix = DEFAULT_KEY_PREFIX,
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
     maxWaitMs = DEFAULT_MAX_WAIT_MS,
+    getKey,
+    onDuplicateTransfer,
+    detectDuplicateTransfers = false,
+    transferKeyPrefix = DEFAULT_TRANSFER_KEY_PREFIX,
   } = options;
 
   const ttlSeconds = resolveTtlSeconds(options.ttlSeconds);
@@ -443,8 +540,18 @@ export function idempotency(options: IdempotencyOptions): RequestHandler {
       return;
     }
 
-    const rawKey = req.headers[lowerHeaderName];
-    const idempotencyKey = Array.isArray(rawKey) ? rawKey[0] : rawKey;
+    let idempotencyKey: string | undefined | null;
+    if (getKey) {
+      try {
+        idempotencyKey = getKey(req);
+      } catch (err) {
+        next(err);
+        return;
+      }
+    } else {
+      const rawKey = req.headers[lowerHeaderName];
+      idempotencyKey = Array.isArray(rawKey) ? rawKey[0] : rawKey;
+    }
 
     if (!idempotencyKey || typeof idempotencyKey !== 'string' || idempotencyKey.trim() === '') {
       next();
@@ -453,6 +560,7 @@ export function idempotency(options: IdempotencyOptions): RequestHandler {
 
     const redisKey = `${keyPrefix}${idempotencyKey}`;
     const fingerprint = computeFingerprint(req);
+    const transferFingerprint = detectDuplicateTransfers ? computeTransferFingerprint(req) : null;
 
     const handle = async (): Promise<void> => {
       // Fast path: check for an existing record before attempting to lock.
@@ -467,6 +575,28 @@ export function idempotency(options: IdempotencyOptions): RequestHandler {
           return;
         }
         // In-progress record exists; fall through to await it.
+      }
+
+      // Detect duplicate transfers submitted under a different idempotency key.
+      if (transferFingerprint) {
+        const duplicateOf = await findDuplicateTransfer(
+          store,
+          transferFingerprint,
+          idempotencyKey,
+          transferKeyPrefix
+        );
+        if (duplicateOf) {
+          if (onDuplicateTransfer) {
+            onDuplicateTransfer({
+              fingerprint: transferFingerprint,
+              originalKey: duplicateOf,
+              duplicateKey: idempotencyKey,
+              path: req.originalUrl || req.url || req.path || '',
+            });
+          }
+          sendDuplicateTransfer(res);
+          return;
+        }
       }
 
       // Try to acquire the lock / in-progress marker.
@@ -513,6 +643,23 @@ export function idempotency(options: IdempotencyOptions): RequestHandler {
         // Could not resolve the in-flight request; retry by executing.
         next();
         return;
+      }
+
+      // Record the transfer fingerprint so subsequent requests under a
+      // different idempotency key can be detected as duplicates.
+      if (transferFingerprint) {
+        try {
+          await recordTransferFingerprint(
+            store,
+            transferFingerprint,
+            idempotencyKey,
+            ttlMs,
+            transferKeyPrefix
+          );
+        } catch {
+          // Best-effort: duplicate detection is advisory and must not block
+          // the primary request.
+        }
       }
 
       // We own the lock. Execute the handler and capture the response.
@@ -582,3 +729,4 @@ export function idempotency(options: IdempotencyOptions): RequestHandler {
 }
 
 export default idempotency;
+export { DEFAULT_TRANSFER_KEY_PREFIX };

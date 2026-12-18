@@ -21,6 +21,90 @@ import type {
 } from '../interfaces';
 
 // ---------------------------------------------------------------------------
+// Sponsor top-up idempotency & withdrawal audit types
+// ---------------------------------------------------------------------------
+
+/**
+ * A persisted sponsor top-up idempotency record.
+ *
+ * Each record is uniquely identified by `idempotencyKey` and also carries a
+ * `transferFingerprint` (a stable hash of the on-chain transfer details) so
+ * duplicate transfers can be detected even when a caller retries with a
+ * different idempotency key.
+ */
+export interface SponsorTopUpRecord {
+  id: string;
+  idempotencyKey: string;
+  transferFingerprint: string;
+  sponsorAddress: string;
+  walletAddress: string;
+  amount: string;
+  asset: string;
+  network: string;
+  transactionHash?: string;
+  status: 'pending' | 'completed' | 'failed';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SponsorTopUpStore {
+  /** Looks up a top-up record by its idempotency key. */
+  getByIdempotencyKey(idempotencyKey: string): Promise<SponsorTopUpRecord | null>;
+  /** Looks up a top-up record by its transfer fingerprint/hash. */
+  getByTransferFingerprint(fingerprint: string): Promise<SponsorTopUpRecord | null>;
+  /**
+   * Inserts a new top-up record. Returns `{ record, created: false }` when a
+   * record with the same idempotency key or transfer fingerprint already
+   * exists, instead of throwing.
+   */
+  insertTopUp(
+    record: Omit<SponsorTopUpRecord, 'createdAt' | 'updatedAt'>,
+  ): Promise<{ record: SponsorTopUpRecord; created: boolean }>;
+  /** Updates the status (and optionally transaction hash) of a top-up record. */
+  updateTopUpStatus(
+    id: string,
+    status: SponsorTopUpRecord['status'],
+    transactionHash?: string,
+  ): Promise<SponsorTopUpRecord>;
+}
+
+/**
+ * A persisted sponsor withdrawal audit record capturing approval state.
+ */
+export interface SponsorWithdrawalAuditRecord {
+  id: string;
+  sponsorAddress: string;
+  withdrawalId: string;
+  walletAddress: string;
+  amount: string;
+  asset: string;
+  network: string;
+  approvals: string[];
+  requiredApprovals: number;
+  status: 'pending' | 'approved' | 'rejected' | 'executed';
+  reason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SponsorWithdrawalAuditStore {
+  createAudit(
+    record: Omit<SponsorWithdrawalAuditRecord, 'createdAt' | 'updatedAt'>,
+  ): Promise<SponsorWithdrawalAuditRecord>;
+  getAudit(id: string): Promise<SponsorWithdrawalAuditRecord | null>;
+  listBySponsor(sponsorAddress: string): Promise<SponsorWithdrawalAuditRecord[]>;
+  listByWithdrawal(withdrawalId: string): Promise<SponsorWithdrawalAuditRecord[]>;
+  updateApprovalState(
+    id: string,
+    patch: {
+      approvals?: string[];
+      status?: SponsorWithdrawalAuditRecord['status'];
+      reason?: string;
+    },
+  ): Promise<SponsorWithdrawalAuditRecord>;
+}
+
+// ---------------------------------------------------------------------------
 // Prisma Client Singleton
 // ---------------------------------------------------------------------------
 
@@ -142,6 +226,37 @@ interface PrismaWebhookDeliveryRow {
   updatedAt: Date;
 }
 
+interface PrismaSponsorTopUpRow {
+  id: string;
+  idempotencyKey: string;
+  transferFingerprint: string;
+  sponsorAddress: string;
+  walletAddress: string;
+  amount: string;
+  asset: string;
+  network: string;
+  transactionHash: string | null;
+  status: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+interface PrismaSponsorWithdrawalAuditRow {
+  id: string;
+  sponsorAddress: string;
+  withdrawalId: string;
+  walletAddress: string;
+  amount: string;
+  asset: string;
+  network: string;
+  approvals: unknown;
+  requiredApprovals: number;
+  status: string;
+  reason: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
 function mapRuleRowToRule(row: PrismaPolicyRuleRow): PolicyRule {
   return {
     id: row.id,
@@ -227,6 +342,43 @@ function mapTenantRowToTenant(row: PrismaTenantRow): Tenant {
       ? (row.allowedDomains as string[])
       : [],
     network: row.network ?? undefined,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+function mapSponsorTopUpRowToRecord(row: PrismaSponsorTopUpRow): SponsorTopUpRecord {
+  return {
+    id: row.id,
+    idempotencyKey: row.idempotencyKey,
+    transferFingerprint: row.transferFingerprint,
+    sponsorAddress: row.sponsorAddress,
+    walletAddress: row.walletAddress,
+    amount: row.amount,
+    asset: row.asset,
+    network: row.network,
+    transactionHash: row.transactionHash ?? undefined,
+    status: row.status as SponsorTopUpRecord['status'],
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+function mapSponsorWithdrawalAuditRowToRecord(
+  row: PrismaSponsorWithdrawalAuditRow,
+): SponsorWithdrawalAuditRecord {
+  return {
+    id: row.id,
+    sponsorAddress: row.sponsorAddress,
+    withdrawalId: row.withdrawalId,
+    walletAddress: row.walletAddress,
+    amount: row.amount,
+    asset: row.asset,
+    network: row.network,
+    approvals: Array.isArray(row.approvals) ? (row.approvals as string[]) : [],
+    requiredApprovals: row.requiredApprovals,
+    status: row.status as SponsorWithdrawalAuditRecord['status'],
+    reason: row.reason ?? undefined,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -786,8 +938,174 @@ export class PrismaWebhookDeliveryStore implements WebhookDeliveryStore {
 }
 
 // ---------------------------------------------------------------------------
+// PrismaSponsorTopUpStore
+// ---------------------------------------------------------------------------
+
+export class PrismaSponsorTopUpStore implements SponsorTopUpStore {
+  private readonly prisma: PrismaClient;
+
+  constructor(prisma: PrismaClient = getPrismaClient()) {
+    this.prisma = prisma;
+  }
+
+  async getByIdempotencyKey(idempotencyKey: string): Promise<SponsorTopUpRecord | null> {
+    const row = await this.prisma.sponsorTopUp.findUnique({ where: { idempotencyKey } });
+    return row ? mapSponsorTopUpRowToRecord(row as unknown as PrismaSponsorTopUpRow) : null;
+  }
+
+  async getByTransferFingerprint(fingerprint: string): Promise<SponsorTopUpRecord | null> {
+    const row = await this.prisma.sponsorTopUp.findUnique({
+      where: { transferFingerprint: fingerprint },
+    });
+    return row ? mapSponsorTopUpRowToRecord(row as unknown as PrismaSponsorTopUpRow) : null;
+  }
+
+  async insertTopUp(
+    record: Omit<SponsorTopUpRecord, 'createdAt' | 'updatedAt'>,
+  ): Promise<{ record: SponsorTopUpRecord; created: boolean }> {
+    try {
+      const row = await this.prisma.sponsorTopUp.create({
+        data: {
+          id: record.id,
+          idempotencyKey: record.idempotencyKey,
+          transferFingerprint: record.transferFingerprint,
+          sponsorAddress: record.sponsorAddress,
+          walletAddress: record.walletAddress,
+          amount: record.amount,
+          asset: record.asset,
+          network: record.network,
+          transactionHash: record.transactionHash ?? null,
+          status: record.status,
+        },
+      });
+      return {
+        record: mapSponsorTopUpRowToRecord(row as unknown as PrismaSponsorTopUpRow),
+        created: true,
+      };
+    } catch (err: unknown) {
+      if (isUniqueConstraintError(err)) {
+        const existing =
+          (await this.getByIdempotencyKey(record.idempotencyKey)) ??
+          (await this.getByTransferFingerprint(record.transferFingerprint));
+        if (existing) {
+          return { record: existing, created: false };
+        }
+      }
+      throw err;
+    }
+  }
+
+  async updateTopUpStatus(
+    id: string,
+    status: SponsorTopUpRecord['status'],
+    transactionHash?: string,
+  ): Promise<SponsorTopUpRecord> {
+    const row = await this.prisma.sponsorTopUp.update({
+      where: { id },
+      data: {
+        status,
+        ...(transactionHash !== undefined ? { transactionHash } : {}),
+      },
+    });
+    return mapSponsorTopUpRowToRecord(row as unknown as PrismaSponsorTopUpRow);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// PrismaSponsorWithdrawalAuditStore
+// ---------------------------------------------------------------------------
+
+export class PrismaSponsorWithdrawalAuditStore implements SponsorWithdrawalAuditStore {
+  private readonly prisma: PrismaClient;
+
+  constructor(prisma: PrismaClient = getPrismaClient()) {
+    this.prisma = prisma;
+  }
+
+  async createAudit(
+    record: Omit<SponsorWithdrawalAuditRecord, 'createdAt' | 'updatedAt'>,
+  ): Promise<SponsorWithdrawalAuditRecord> {
+    const row = await this.prisma.sponsorWithdrawalAudit.create({
+      data: {
+        id: record.id,
+        sponsorAddress: record.sponsorAddress,
+        withdrawalId: record.withdrawalId,
+        walletAddress: record.walletAddress,
+        amount: record.amount,
+        asset: record.asset,
+        network: record.network,
+        approvals: record.approvals,
+        requiredApprovals: record.requiredApprovals,
+        status: record.status,
+        reason: record.reason ?? null,
+      },
+    });
+    return mapSponsorWithdrawalAuditRowToRecord(
+      row as unknown as PrismaSponsorWithdrawalAuditRow,
+    );
+  }
+
+  async getAudit(id: string): Promise<SponsorWithdrawalAuditRecord | null> {
+    const row = await this.prisma.sponsorWithdrawalAudit.findUnique({ where: { id } });
+    return row
+      ? mapSponsorWithdrawalAuditRowToRecord(row as unknown as PrismaSponsorWithdrawalAuditRow)
+      : null;
+  }
+
+  async listBySponsor(sponsorAddress: string): Promise<SponsorWithdrawalAuditRecord[]> {
+    const rows = await this.prisma.sponsorWithdrawalAudit.findMany({
+      where: { sponsorAddress },
+      orderBy: { createdAt: 'desc' },
+    });
+    return rows.map((row) =>
+      mapSponsorWithdrawalAuditRowToRecord(row as unknown as PrismaSponsorWithdrawalAuditRow),
+    );
+  }
+
+  async listByWithdrawal(withdrawalId: string): Promise<SponsorWithdrawalAuditRecord[]> {
+    const rows = await this.prisma.sponsorWithdrawalAudit.findMany({
+      where: { withdrawalId },
+      orderBy: { createdAt: 'desc' },
+    });
+    return rows.map((row) =>
+      mapSponsorWithdrawalAuditRowToRecord(row as unknown as PrismaSponsorWithdrawalAuditRow),
+    );
+  }
+
+  async updateApprovalState(
+    id: string,
+    patch: {
+      approvals?: string[];
+      status?: SponsorWithdrawalAuditRecord['status'];
+      reason?: string;
+    },
+  ): Promise<SponsorWithdrawalAuditRecord> {
+    const row = await this.prisma.sponsorWithdrawalAudit.update({
+      where: { id },
+      data: {
+        ...(patch.approvals !== undefined ? { approvals: patch.approvals } : {}),
+        ...(patch.status !== undefined ? { status: patch.status } : {}),
+        ...(patch.reason !== undefined ? { reason: patch.reason ?? null } : {}),
+      },
+    });
+    return mapSponsorWithdrawalAuditRowToRecord(
+      row as unknown as PrismaSponsorWithdrawalAuditRow,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Utilities
 // ---------------------------------------------------------------------------
+
+function isUniqueConstraintError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    (err as { code?: string }).code === 'P2002'
+  );
+}
 
 function isNotFoundError(err: unknown): boolean {
   return (
