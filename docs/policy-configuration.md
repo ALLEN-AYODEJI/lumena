@@ -10,6 +10,9 @@ The Lumen `PolicyEngine` allows integrators to enforce rules on wallets before t
 3. [API Reference](#3-api-reference)
    - [POST /policy](#post-policy)
    - [GET /policy/:walletId](#get-policywalletid)
+   - [GET /policy/:walletId/export](#get-policywalletidexport)
+   - [POST /policy/import](#post-policyimport)
+   - [POST /policy/:walletId/rollback](#post-policywalletidrollback)
 4. [Example Configurations](#4-example-configurations)
    - [Spend Limit Policy](#spend-limit-policy)
    - [USD Spend Limit Policy](#usd-spend-limit-policy)
@@ -20,6 +23,9 @@ The Lumen `PolicyEngine` allows integrators to enforce rules on wallets before t
    - [Example Fixtures](#example-fixtures)
    - [Rule Type Matrix](#rule-type-matrix)
    - [Running the Examples in CI](#running-the-examples-in-ci)
+6. [Evaluation Reason Codes](#6-evaluation-reason-codes)
+7. [Policy Export and Import](#7-policy-export-and-import)
+8. [Rollback to a Previously Approved Policy Version](#8-rollback-to-a-previously-approved-policy-version)
 
 ---
 
@@ -333,6 +339,161 @@ Returned when no policy configuration exists for the provided `walletId`.
 ```json
 {
   "error": "No policy found"
+}
+```
+
+### GET `/policy/:walletId/export`
+
+Exports the currently active policy for a wallet as a portable, versioned
+document. The exported document is self-describing and can be re-imported on
+another wallet or environment via `POST /policy/import`.
+
+- **URL**: `/policy/:walletId/export`
+- **Method**: `GET`
+
+#### Response (200 OK)
+```json
+{
+  "schemaVersion": 1,
+  "exportedAt": "2026-07-16T13:40:00.000Z",
+  "policy": {
+    "id": "c1a2e3f4-5b6c-7d8e-9f0a-1b2c3d4e5f6a",
+    "walletId": "GB2X2Z5XQ7Y6F3T3C7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2K",
+    "version": 3,
+    "rules": [
+      {
+        "type": "spend_limit",
+        "asset": "native",
+        "maxPerTx": "100.0",
+        "maxDaily": "500.0"
+      }
+    ],
+    "createdAt": "2026-07-16T13:40:00.000Z"
+  }
+}
+```
+
+#### Response (404 Not Found)
+Returned when no policy configuration exists for the provided `walletId`.
+```json
+{
+  "error": "No policy found"
+}
+```
+
+### POST `/policy/import`
+
+Imports a policy document produced by `GET /policy/:walletId/export`. The
+document is validated against the policy JSON schema (see
+[Policy Export and Import](#7-policy-export-and-import)) before it is stored.
+
+- **URL**: `/policy/import`
+- **Method**: `POST`
+- **Headers**:
+  - `Content-Type: application/json`
+
+#### Request Body
+```json
+{
+  "schemaVersion": 1,
+  "walletId": "GD3Y2Z5XQ7Y6F3T3C7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2K",
+  "rules": [
+    {
+      "type": "spend_limit",
+      "asset": "native",
+      "maxPerTx": "50",
+      "maxDaily": "200"
+    }
+  ]
+}
+```
+
+#### Response (200 OK)
+Returns the imported policy, including the newly assigned `id` and `version`.
+```json
+{
+  "id": "d2b3f4a5-6c7d-8e9f-0a1b-2c3d4e5f6a7b",
+  "walletId": "GD3Y2Z5XQ7Y6F3T3C7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2K",
+  "version": 1,
+  "rules": [
+    {
+      "type": "spend_limit",
+      "asset": "native",
+      "maxPerTx": "50",
+      "maxDaily": "200"
+    }
+  ],
+  "createdAt": "2026-07-16T13:45:00.000Z"
+}
+```
+
+#### Response (400 Bad Request)
+Returned when the document fails schema validation. The `errors` array lists
+each validation failure with a JSON pointer to the offending field.
+```json
+{
+  "error": "Invalid policy document",
+  "errors": [
+    {
+      "path": "/rules/0/maxPerTx",
+      "message": "must match pattern ^[0-9]+(?:\\.[0-9]+)?$"
+    }
+  ]
+}
+```
+
+### POST `/policy/:walletId/rollback`
+
+Restores a previously approved policy version for the wallet. The target
+version must exist in the wallet's approved version history; rollback creates a
+new version whose contents match the target version, so history is never
+rewritten.
+
+- **URL**: `/policy/:walletId/rollback`
+- **Method**: `POST`
+- **Headers**:
+  - `Content-Type: application/json`
+
+#### Request Body
+```json
+{
+  "version": 2
+}
+```
+
+#### Response (200 OK)
+```json
+{
+  "id": "c1a2e3f4-5b6c-7d8e-9f0a-1b2c3d4e5f6a",
+  "walletId": "GB2X2Z5XQ7Y6F3T3C7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2K",
+  "version": 4,
+  "rolledBackFrom": 2,
+  "rules": [
+    {
+      "type": "spend_limit",
+      "asset": "native",
+      "maxPerTx": "50",
+      "maxDaily": "200"
+    }
+  ],
+  "createdAt": "2026-07-16T14:00:00.000Z"
+}
+```
+
+#### Response (404 Not Found)
+Returned when the wallet has no policy or the requested version does not exist.
+```json
+{
+  "error": "Policy version not found"
+}
+```
+
+#### Response (409 Conflict)
+Returned when the requested version is not in an approved state and therefore
+cannot be rolled back to.
+```json
+{
+  "error": "Policy version is not approved"
 }
 ```
 
@@ -889,3 +1050,253 @@ npm test -- test/policy/examples.test.ts
 
 Because the test runs as part of the default `npm test` suite, the examples are
 validated on every CI run.
+
+---
+
+## 6. Evaluation Reason Codes
+
+Every policy evaluation returns a stable, machine-readable `reasonCode` in
+addition to the human-readable `reason`. SDK consumers should branch on
+`reasonCode` only — the `reason` string is informational and may change.
+
+```typescript
+export type PolicyEvaluationReasonCode =
+  | "POLICY_ALLOWED"
+  | "POLICY_DENIED"
+  | "RULE_SPEND_LIMIT_EXCEEDED"
+  | "RULE_USD_SPEND_LIMIT_EXCEEDED"
+  | "RULE_ORACLE_PRICE_STALE"
+  | "RULE_VELOCITY_EXCEEDED"
+  | "RULE_DESTINATION_NOT_ALLOWED"
+  | "RULE_DESTINATION_BLOCKED"
+  | "RULE_ASSET_NOT_ALLOWED"
+  | "RULE_SESSION_KEY_INVALID"
+  | "RULE_SESSION_KEY_EXPIRED"
+  | "RULE_SESSION_KEY_SPEND_EXCEEDED"
+  | "RULE_TIMEBOUNDS_EXCEEDED"
+  | "RULE_MAX_OPERATIONS_EXCEEDED"
+  | "RULE_FEE_LIMIT_EXCEEDED"
+  | "RULE_CONTRACT_NOT_ALLOWED"
+  | "RULE_CONTRACT_FUNCTION_NOT_ALLOWED"
+  | "RULE_INVALID_INPUT";
+
+export interface PolicyEvaluationResult {
+  allowed: boolean;
+  reasonCode: PolicyEvaluationReasonCode;
+  reason: string;
+  ruleType?: PolicyRule["type"];
+  ruleIndex?: number;
+}
+```
+
+### Semantics
+
+| `reasonCode` | `allowed` | Meaning |
+| --- | --- | --- |
+| `POLICY_ALLOWED` | `true` | Every rule passed. |
+| `POLICY_DENIED` | `false` | Generic denial not attributable to a specific rule. |
+| `RULE_SPEND_LIMIT_EXCEEDED` | `false` | `amount` or `dailyTotal` exceeds the configured asset limits. |
+| `RULE_USD_SPEND_LIMIT_EXCEEDED` | `false` | `usdValue` or `usdDailyTotal` exceeds the configured USD limits. |
+| `RULE_ORACLE_PRICE_STALE` | `false` | Oracle price is missing or older than `maxPriceAgeSeconds` (fails closed). |
+| `RULE_VELOCITY_EXCEEDED` | `false` | `transactionsInWindow` exceeds `maxTransactions`. |
+| `RULE_DESTINATION_NOT_ALLOWED` | `false` | `destination` is not in an `allowlist` rule. |
+| `RULE_DESTINATION_BLOCKED` | `false` | `destination` is in a `blocklist` rule. |
+| `RULE_ASSET_NOT_ALLOWED` | `false` | `asset` is not in an `asset_allowlist` rule. |
+| `RULE_SESSION_KEY_INVALID` | `false` | `sessionPublicKey` does not match the rule. |
+| `RULE_SESSION_KEY_EXPIRED` | `false` | The session key is past `expiresAt`. |
+| `RULE_SESSION_KEY_SPEND_EXCEEDED` | `false` | `amount` exceeds the session key `maxSpend`. |
+| `RULE_TIMEBOUNDS_EXCEEDED` | `false` | The transaction time window exceeds `maxWindowSeconds` or is unbounded when disallowed. |
+| `RULE_MAX_OPERATIONS_EXCEEDED` | `false` | `operations` exceeds `maxOperations`. |
+| `RULE_FEE_LIMIT_EXCEEDED` | `false` | `feeStroops` exceeds `maxFeeStroops`. |
+| `RULE_CONTRACT_NOT_ALLOWED` | `false` | `contractId` is not in a `contract_allowlist` rule. |
+| `RULE_CONTRACT_FUNCTION_NOT_ALLOWED` | `false` | `function` is not in `allowedFunctions`. |
+| `RULE_INVALID_INPUT` | `false` | The transaction or rule payload is malformed (e.g. non-numeric amount). |
+
+### Failure semantics
+
+- Reason codes are **stable**: existing codes are never renamed or removed;
+  new codes may be added in future releases.
+- Rules are evaluated in order and evaluation stops at the first failing rule,
+  so `ruleIndex` identifies the first rule that denied the transaction.
+- Invalid input fails closed with `RULE_INVALID_INPUT`; it never falls through
+  to `POLICY_ALLOWED`.
+- `reasonCode` is always present on a result, including when `allowed` is
+  `true`.
+
+### Example
+
+```typescript
+const result = engine.evaluate(policy, transaction);
+
+if (!result.allowed) {
+  switch (result.reasonCode) {
+    case "RULE_ORACLE_PRICE_STALE":
+      // Prompt the user to retry once the oracle refreshes.
+      break;
+    case "RULE_SPEND_LIMIT_EXCEEDED":
+      // Surface the remaining daily allowance.
+      break;
+    default:
+      // Generic denial handling.
+      break;
+  }
+}
+```
+
+---
+
+## 7. Policy Export and Import
+
+Policies can be exported as a portable JSON document and imported into another
+wallet or environment. Import always runs full schema validation before the
+policy is persisted.
+
+### Export payload format
+
+```json
+{
+  "schemaVersion": 1,
+  "exportedAt": "2026-07-16T13:40:00.000Z",
+  "policy": {
+    "id": "c1a2e3f4-5b6c-7d8e-9f0a-1b2c3d4e5f6a",
+    "walletId": "GB2X2Z5XQ7Y6F3T3C7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2K",
+    "version": 3,
+    "rules": [
+      {
+        "type": "spend_limit",
+        "asset": "native",
+        "maxPerTx": "100.0",
+        "maxDaily": "500.0"
+      }
+    ],
+    "createdAt": "2026-07-16T13:40:00.000Z"
+  }
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `schemaVersion` | integer | Export document schema version. Currently `1`. |
+| `exportedAt` | string (ISO 8601) | Timestamp the export was generated. |
+| `policy.id` | string | Source policy id (informational; a new id is assigned on import). |
+| `policy.walletId` | string | Source wallet address (informational; the import request supplies the target wallet). |
+| `policy.version` | integer | Source policy version (informational). |
+| `policy.rules` | `PolicyRule[]` | The rules to import. |
+| `policy.createdAt` | string (ISO 8601) | Source creation timestamp (informational). |
+
+### Import payload format
+
+```json
+{
+  "schemaVersion": 1,
+  "walletId": "GD3Y2Z5XQ7Y6F3T3C7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2K",
+  "rules": [
+    {
+      "type": "spend_limit",
+      "asset": "native",
+      "maxPerTx": "50",
+      "maxDaily": "200"
+    }
+  ]
+}
+```
+
+### Schema validation rules
+
+The import document is validated against the `CreatePolicyRequest` schema in
+[Section 2](#2-json-schema) plus the following constraints:
+
+- `schemaVersion` is required and must be an integer equal to a supported
+  version (`1`). Unknown versions are rejected.
+- `walletId` is required and must match `^G[A-Z2-7]{55}$`.
+- `rules` is required, must be a non-empty array, and every item must match one
+  of the `PolicyRule` variants.
+- Decimal string fields (`maxPerTx`, `maxDaily`, `maxPerTxUsd`, `maxDailyUsd`,
+  `maxSpend`) must match `^[0-9]+(?:\.[0-9]+)?$`.
+- Integer fields (`maxTransactions`, `windowMinutes`, `maxPriceAgeSeconds`,
+  `maxOperations`, `maxFeeStroops`) must be integers within their documented
+  minimums.
+- Unknown properties on rule objects are rejected.
+
+### Failure semantics
+
+- Validation failures return `400 Bad Request` with an `errors` array of
+  `{ path, message }` entries; nothing is persisted.
+- Importing a policy for a wallet that already has one creates a new version
+  rather than overwriting history.
+- Import never bypasses the signing or network validation boundaries: the
+  imported policy is subject to the same evaluation rules as a policy created
+  via `POST /policy`.
+
+### Example
+
+```typescript
+const exported = await client.exportPolicy(walletId);
+const imported = await client.importPolicy({
+  schemaVersion: exported.schemaVersion,
+  walletId: targetWalletId,
+  rules: exported.policy.rules,
+});
+```
+
+---
+
+## 8. Rollback to a Previously Approved Policy Version
+
+`POST /policy/:walletId/rollback` restores the contents of a previously
+approved policy version. Rollback is append-only: it creates a **new** version
+whose rules match the target version, leaving the full version history intact.
+
+### Request
+
+```json
+{
+  "version": 2
+}
+```
+
+### Response
+
+```json
+{
+  "id": "c1a2e3f4-5b6c-7d8e-9f0a-1b2c3d4e5f6a",
+  "walletId": "GB2X2Z5XQ7Y6F3T3C7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2K",
+  "version": 4,
+  "rolledBackFrom": 2,
+  "rules": [
+    {
+      "type": "spend_limit",
+      "asset": "native",
+      "maxPerTx": "50",
+      "maxDaily": "200"
+    }
+  ],
+  "createdAt": "2026-07-16T14:00:00.000Z"
+}
+```
+
+### Behavior
+
+- `version` is required and must be a positive integer.
+- The target version must exist in the wallet's version history and must have
+  been approved; unapproved or rejected versions cannot be rolled back to.
+- Rolling back to the currently active version is a no-op that still returns
+  the current policy (no new version is created).
+- Rollback does not re-run approval; it reuses the approval recorded for the
+  target version.
+
+### Failure semantics
+
+| Status | Condition | Body |
+| --- | --- | --- |
+| `400 Bad Request` | `version` missing or not a positive integer | `{ "error": "Invalid version" }` |
+| `404 Not Found` | Wallet has no policy, or the version does not exist | `{ "error": "Policy version not found" }` |
+| `409 Conflict` | Target version exists but is not approved | `{ "error": "Policy version is not approved" }` |
+
+### Example
+
+```typescript
+// Roll back to version 2 after a bad policy change in version 3.
+const restored = await client.rollbackPolicy(walletId, 2);
+console.log(restored.version, restored.rolledBackFrom); // 4, 2
+```

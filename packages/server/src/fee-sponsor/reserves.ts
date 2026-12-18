@@ -169,6 +169,91 @@ export interface SponsorReserveReport {
   wallets: WalletReserveEntry[];
 }
 
+/**
+ * A single observed sponsorship activity event used to project future funding
+ * requirements. Each event represents a change in sponsored base reserves.
+ */
+export interface SponsorFundingActivity {
+  /** ISO-8601 timestamp of when the activity occurred. */
+  timestamp: string;
+  /** Change in sponsored base reserves (positive = new sponsorship, negative = released). */
+  reserveDelta: number;
+}
+
+/** Options controlling how the sponsor funding forecast is computed. */
+export interface SponsorFundingForecastOpts {
+  /** Recent activity events to project from. */
+  activity: SponsorFundingActivity[];
+  /** Current sponsored base reserves held by the sponsor. */
+  currentReserves: number;
+  /** Number of days to project forward. Defaults to 30. */
+  horizonDays?: number;
+  /** Rolling window in days used to compute the recent activity rate. Defaults to 30. */
+  windowDays?: number;
+  /** Minimum number of events required before a forecast is produced. Defaults to 1. */
+  minEvents?: number;
+  /** Network base reserve in XLM. Defaults to 0.5. */
+  baseReserveXlm?: number;
+  /** Optional maximum exposure in XLM before the forecast flags a limit breach. */
+  maxExposureXlm?: number;
+  /** Reference time used to evaluate the window. Defaults to now. */
+  now?: Date;
+}
+
+/** Projected sponsor funding requirement derived from recent activity. */
+export interface SponsorFundingForecast {
+  /** ISO-8601 timestamp of when the forecast was generated. */
+  generatedAt: string;
+  /** Rolling window in days used to compute the activity rate. */
+  windowDays: number;
+  /** Projection horizon in days. */
+  horizonDays: number;
+  /** Number of activity events considered within the window. */
+  eventsConsidered: number;
+  /** Net reserve change observed within the window. */
+  netReserveDelta: number;
+  /** Average daily reserve change within the window. */
+  dailyRateReserves: number;
+  /** Projected reserve change over the horizon. */
+  projectedDeltaReserves: number;
+  /** Current sponsored reserves. */
+  currentReserves: number;
+  /** Projected sponsored reserves at the end of the horizon (never negative). */
+  projectedReserves: number;
+  baseReserveXlm: number;
+  /** Current locked XLM. */
+  currentLockedXlm: number;
+  /** Projected locked XLM at the end of the horizon. */
+  projectedLockedXlm: number;
+  /** Additional XLM the sponsor is expected to need over the horizon (never negative). */
+  projectedFundingNeedXlm: number;
+  /** Whether the forecast is based on insufficient data. */
+  insufficientData: boolean;
+  /** Configured maximum exposure in XLM, if any. */
+  maxExposureXlm?: number;
+  /** Whether the projected locked XLM exceeds `maxExposureXlm`. */
+  exceedsLimit: boolean;
+}
+
+/** Thrown when a funding activity event is malformed. */
+export class InvalidFundingActivityError extends Error {
+  readonly index: number;
+
+  constructor(index: number, message: string) {
+    super(message);
+    this.name = "InvalidFundingActivityError";
+    this.index = index;
+  }
+}
+
+/** Thrown when forecast options are invalid. */
+export class InvalidFundingForecastOptionsError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "InvalidFundingForecastOptionsError";
+  }
+}
+
 interface SponsoredAccountRecord {
   sponsor?: string;
   num_sponsoring?: number;
@@ -427,6 +512,118 @@ export class SponsorReserveService {
       reconciled: discrepancies.length === 0,
       discrepancies,
       generatedAt: new Date().toISOString(),
+    };
+  }
+
+  /**
+   * Projects future sponsor funding requirements from recent sponsorship
+   * activity and current reserves.
+   *
+   * - `activity` events must have a valid ISO-8601 `timestamp` and a finite
+   *   `reserveDelta`; otherwise {@link InvalidFundingActivityError} is thrown.
+   * - `currentReserves` must be a non-negative finite number, `horizonDays` and
+   *   `windowDays` must be positive finite numbers, and `minEvents` must be a
+   *   non-negative integer; otherwise {@link InvalidFundingForecastOptionsError}
+   *   is thrown.
+   * - Events outside the rolling window (relative to `now`) are ignored.
+   * - When fewer than `minEvents` events fall within the window, the forecast
+   *   is returned with `insufficientData: true` and a zero projected delta.
+   * - `projectedReserves` and `projectedFundingNeedXlm` are clamped at zero.
+   */
+  forecastFunding(opts: SponsorFundingForecastOpts): SponsorFundingForecast {
+    const baseReserveXlm = opts.baseReserveXlm ?? this.baseReserveXlm;
+    if (!Number.isFinite(baseReserveXlm) || baseReserveXlm <= 0) {
+      throw new InvalidFundingForecastOptionsError(
+        `Invalid baseReserveXlm: ${baseReserveXlm}`,
+      );
+    }
+    if (!Number.isFinite(opts.currentReserves) || opts.currentReserves < 0) {
+      throw new InvalidFundingForecastOptionsError(
+        `Invalid currentReserves: ${opts.currentReserves}`,
+      );
+    }
+    const horizonDays = opts.horizonDays ?? 30;
+    if (!Number.isFinite(horizonDays) || horizonDays <= 0) {
+      throw new InvalidFundingForecastOptionsError(
+        `Invalid horizonDays: ${horizonDays}`,
+      );
+    }
+    const windowDays = opts.windowDays ?? 30;
+    if (!Number.isFinite(windowDays) || windowDays <= 0) {
+      throw new InvalidFundingForecastOptionsError(
+        `Invalid windowDays: ${windowDays}`,
+      );
+    }
+    const minEvents = opts.minEvents ?? 1;
+    if (!Number.isInteger(minEvents) || minEvents < 0) {
+      throw new InvalidFundingForecastOptionsError(
+        `Invalid minEvents: ${minEvents}`,
+      );
+    }
+    if (opts.maxExposureXlm !== undefined && (!Number.isFinite(opts.maxExposureXlm) || opts.maxExposureXlm < 0)) {
+      throw new InvalidFundingForecastOptionsError(
+        `Invalid maxExposureXlm: ${opts.maxExposureXlm}`,
+      );
+    }
+
+    const now = opts.now ?? new Date();
+    if (Number.isNaN(now.getTime())) {
+      throw new InvalidFundingForecastOptionsError("Invalid now date");
+    }
+    const windowStart = now.getTime() - windowDays * 24 * 60 * 60 * 1000;
+
+    let eventsConsidered = 0;
+    let netReserveDelta = 0;
+    for (let i = 0; i < opts.activity.length; i++) {
+      const event = opts.activity[i];
+      if (!Number.isFinite(event.reserveDelta)) {
+        throw new InvalidFundingActivityError(
+          i,
+          `Invalid reserveDelta at index ${i}: ${event.reserveDelta}`,
+        );
+      }
+      const ts = Date.parse(event.timestamp);
+      if (Number.isNaN(ts)) {
+        throw new InvalidFundingActivityError(
+          i,
+          `Invalid timestamp at index ${i}: "${event.timestamp}"`,
+        );
+      }
+      if (ts < windowStart || ts > now.getTime()) continue;
+      eventsConsidered++;
+      netReserveDelta += event.reserveDelta;
+    }
+
+    const insufficientData = eventsConsidered < minEvents;
+    const dailyRateReserves = insufficientData ? 0 : netReserveDelta / windowDays;
+    const projectedDeltaReserves = insufficientData ? 0 : dailyRateReserves * horizonDays;
+    const projectedReserves = Math.max(0, opts.currentReserves + projectedDeltaReserves);
+
+    const currentLockedXlm = toXlm(opts.currentReserves, baseReserveXlm);
+    const projectedLockedXlm = toXlm(projectedReserves, baseReserveXlm);
+    const projectedFundingNeedXlm = Math.max(
+      0,
+      Number((projectedLockedXlm - currentLockedXlm).toFixed(7)),
+    );
+
+    return {
+      generatedAt: now.toISOString(),
+      windowDays,
+      horizonDays,
+      eventsConsidered,
+      netReserveDelta,
+      dailyRateReserves,
+      projectedDeltaReserves,
+      currentReserves: opts.currentReserves,
+      projectedReserves,
+      baseReserveXlm,
+      currentLockedXlm,
+      projectedLockedXlm,
+      projectedFundingNeedXlm,
+      insufficientData,
+      maxExposureXlm: opts.maxExposureXlm,
+      exceedsLimit:
+        opts.maxExposureXlm !== undefined && projectedLockedXlm > opts.maxExposureXlm,
     };
   }
 

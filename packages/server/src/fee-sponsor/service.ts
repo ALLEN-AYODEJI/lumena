@@ -4,6 +4,14 @@ import type { StellarClient } from "@lumen/core";
 import type { WebhookDispatcher } from "../webhook/dispatcher.js";
 import { trackOperation } from "../lifecycle.js";
 import type { SequenceAllocator, SequenceReservation } from "./sequence-allocator.js";
+import {
+  forecastSponsorFunding,
+  DEFAULT_FORECAST_WINDOW_MS,
+  DEFAULT_FORECAST_HORIZON_MS,
+  DEFAULT_FORECAST_MIN_SAMPLES,
+  type SponsorFundingForecast,
+  type SponsorFundingForecastOptions,
+} from "./funding-forecast.js";
 
 /** Default maximum fee (in stroops) the sponsor will ever pay for a fee-bump. */
 export const DEFAULT_MAX_FEE_STROOPS = 10_000_000;
@@ -259,6 +267,17 @@ export interface SponsorSelectionOptions {
   random?: () => number;
 }
 
+/** Options for {@link FeeSponsorService.forecastFunding}. */
+export interface SponsorFundingForecastRequest
+  extends Omit<SponsorFundingForecastOptions, "samples" | "now"> {
+  /** Optional network filter applied to recorded transaction activity. */
+  network?: string;
+  /** Optional workload filter applied to recorded transaction activity. */
+  workload?: string;
+  /** Clock injection for deterministic tests. Defaults to the service clock. */
+  now?: () => number;
+}
+
 function normalizeKeyPart(value: string | undefined): string {
   return (value ?? "").trim().toLowerCase();
 }
@@ -348,6 +367,12 @@ export interface FeeSponsorOpts {
   withdrawalRequiredApprovals?: number;
   /** Clock injection used by top-up and withdrawal bookkeeping. */
   now?: () => number;
+  /** Default lookback window (ms) for funding forecasts. */
+  forecastWindowMs?: number;
+  /** Default forecast horizon (ms) for funding forecasts. */
+  forecastHorizonMs?: number;
+  /** Minimum samples required before a forecast is produced. */
+  forecastMinSamples?: number;
 }
 
 export class FeeSponsorService {
@@ -372,6 +397,16 @@ export class FeeSponsorService {
   private withdrawalAudit: SponsorWithdrawalAuditRecord[] = [];
   private topUpCounter = 0;
   private withdrawalCounter = 0;
+  private forecastWindowMs: number;
+  private forecastHorizonMs: number;
+  private forecastMinSamples: number;
+  /** Recent sponsor fee spend samples (stroops) used for forecasting. */
+  private feeSpendSamples: Array<{
+    amountStroops: number;
+    timestamp: number;
+    network?: string;
+    workload?: string;
+  }> = [];
 
   constructor(opts: FeeSponsorOpts) {
     this.client = opts.client;
@@ -418,6 +453,9 @@ export class FeeSponsorService {
     this.withdrawalRequiredApprovals =
       opts.withdrawalRequiredApprovals ?? DEFAULT_WITHDRAWAL_REQUIRED_APPROVALS;
     this.now = opts.now ?? (() => Date.now());
+    this.forecastWindowMs = opts.forecastWindowMs ?? DEFAULT_FORECAST_WINDOW_MS;
+    this.forecastHorizonMs = opts.forecastHorizonMs ?? DEFAULT_FORECAST_HORIZON_MS;
+    this.forecastMinSamples = opts.forecastMinSamples ?? DEFAULT_FORECAST_MIN_SAMPLES;
   }
 
   /** Number of automatic resequence events observed by this service. */
@@ -793,6 +831,83 @@ export class FeeSponsorService {
     return [...this.withdrawalAudit];
   }
 
+  /**
+   * Record a sponsor fee-spend sample for funding forecasting. Called
+   * internally after each successful fee-bump submission; exposed so callers
+   * can seed activity from external sources (e.g. historical ledgers).
+   */
+  recordFeeSpend(
+    amountStroops: number,
+    meta: { network?: string; workload?: string; timestamp?: number } = {},
+  ): void {
+    if (!Number.isFinite(amountStroops) || amountStroops < 0) {
+      throw new Error(`Invalid fee spend amount: ${amountStroops}`);
+    }
+    this.feeSpendSamples.push({
+      amountStroops,
+      timestamp: meta.timestamp ?? this.now(),
+      network: meta.network,
+      workload: meta.workload,
+    });
+  }
+
+  /**
+   * Forecast sponsor funding needs from recent transaction activity.
+   *
+   * Behaviour:
+   * - Uses fee-spend samples recorded within `windowMs` (default
+   *   {@link DEFAULT_FORECAST_WINDOW_MS}) to project spend over `horizonMs`
+   *   (default {@link DEFAULT_FORECAST_HORIZON_MS}).
+   * - Samples may be filtered by `network` and/or `workload`.
+   * - When fewer than `minSamples` (default
+   *   {@link DEFAULT_FORECAST_MIN_SAMPLES}) samples are available, the
+   *   forecast is returned with `sufficientData: false` rather than throwing.
+   * - Invalid numeric options (non-finite or negative window/horizon, or a
+   *   non-positive minSamples) throw a plain `Error`.
+   */
+  forecastFunding(
+    req: SponsorFundingForecastRequest = {},
+  ): SponsorFundingForecast {
+    const windowMs = req.windowMs ?? this.forecastWindowMs;
+    const horizonMs = req.horizonMs ?? this.forecastHorizonMs;
+    const minSamples = req.minSamples ?? this.forecastMinSamples;
+    if (!Number.isFinite(windowMs) || windowMs <= 0) {
+      throw new Error(`Invalid forecast window: ${windowMs}`);
+    }
+    if (!Number.isFinite(horizonMs) || horizonMs <= 0) {
+      throw new Error(`Invalid forecast horizon: ${horizonMs}`);
+    }
+    if (!Number.isInteger(minSamples) || minSamples <= 0) {
+      throw new Error(`Invalid forecast minSamples: ${minSamples}`);
+    }
+
+    const now = (req.now ?? this.now)();
+    const network = req.network?.trim();
+    const workload = req.workload?.trim();
+    const samples = this.feeSpendSamples
+      .filter((s) => now - s.timestamp <= windowMs)
+      .filter(
+        (s) =>
+          network === undefined ||
+          normalizeKeyPart(s.network) === normalizeKeyPart(network),
+      )
+      .filter(
+        (s) =>
+          workload === undefined ||
+          normalizeKeyPart(s.workload) === normalizeKeyPart(workload),
+      )
+      .map((s) => ({ amountStroops: s.amountStroops, timestamp: s.timestamp }));
+
+    return forecastSponsorFunding({
+      ...req,
+      samples,
+      windowMs,
+      horizonMs,
+      minSamples,
+      now: () => now,
+    });
+  }
+
   async wrapFeeBump(
     innerTxXdr: string,
     sequence?: string,
@@ -923,6 +1038,12 @@ export class FeeSponsorService {
         if (this.sequenceAllocator && reservation !== undefined) {
           await this.sequenceAllocator.commit(reservation.token).catch(() => {});
         }
+
+        // Feed the funding forecast with the fee actually paid by the sponsor.
+        this.recordFeeSpend(Number(parsed.fee), {
+          network: sponsor.network,
+          workload: sponsor.workload,
+        });
 
         if (this.webhookDispatcher) {
           this.webhookDispatcher
