@@ -115,6 +115,24 @@ paths:
           description: Invalid request validation error
         '403':
           description: Transaction denied by policy rules
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+                    example: policy_denied
+                  reasonCode:
+                    $ref: '#/components/schemas/PolicyReasonCode'
+                  reason:
+                    type: string
+                    description: Human-readable reason the transaction was denied.
+                    example: Spend limit exceeded
+                required:
+                  - error
+                  - reasonCode
+                  - reason
         '422':
           description: >
             Soroban simulation failed or exceeded the configured resource policy.
@@ -585,7 +603,11 @@ paths:
   /policy/{id}/rollback:
     post:
       summary: Roll Back Policy
-      description: Restores a policy to a previous immutable version, creating a new version recording the rollback.
+      description: >
+        Restores a policy to a previously approved immutable version. The target
+        version must exist and must have been approved; the rollback itself is
+        recorded as a new version (with `author` and `createdAt`) so history is
+        never rewritten. Rolling back to the current version is rejected.
       parameters:
         - name: id
           in: path
@@ -602,7 +624,8 @@ paths:
               properties:
                 version:
                   type: integer
-                  description: Version number to restore.
+                  minimum: 1
+                  description: Version number to restore. Must reference an existing approved version.
                   example: 2
               required:
                 - version
@@ -614,7 +637,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/Policy'
         '400':
-          description: Invalid rollback request
+          description: >
+            Invalid rollback request (e.g. non-integer version, version equal to
+            the current version, or target version was never approved).
         '404':
           description: Policy or version not found
   /policy/templates:
@@ -687,7 +712,11 @@ paths:
   /policy/{walletId}/export:
     get:
       summary: Export Wallet Policy
-      description: Exports the wallet policy as a validated JSON document suitable for import elsewhere.
+      description: >
+        Exports the wallet policy as a validated JSON document suitable for
+        import elsewhere. The document carries a `schemaVersion` so importers can
+        reject incompatible formats, and every rule is validated against the rule
+        schemas before the export is returned.
       parameters:
         - name: walletId
           in: path
@@ -701,45 +730,23 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                properties:
-                  walletId:
-                    type: string
-                  rules:
-                    type: array
-                    items:
-                      type: object
-                required:
-                  - rules
+                $ref: '#/components/schemas/PolicyExportDocument'
         '404':
           description: No policy found for wallet
   /policy/import:
     post:
       summary: Import Wallet Policy
-      description: Imports a JSON policy document, validating all rules against the rule schemas before storing a new policy version.
+      description: >
+        Imports a JSON policy document, validating `schemaVersion` and all rules
+        against the rule schemas before storing a new policy version. Unknown
+        rule types, missing required fields, and unsupported schema versions are
+        rejected with 400 and a structured list of validation errors.
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: object
-              properties:
-                walletId:
-                  type: string
-                  description: Stellar public key address of the wallet.
-                  example: GAD7654...
-                rules:
-                  type: array
-                  items:
-                    oneOf:
-                      - $ref: '#/components/schemas/SpendLimitRule'
-                      - $ref: '#/components/schemas/VelocityRule'
-                      - $ref: '#/components/schemas/AllowlistRule'
-                      - $ref: '#/components/schemas/MaxOperationsRule'
-                      - $ref: '#/components/schemas/ContractAllowlistRule'
-              required:
-                - walletId
-                - rules
+              $ref: '#/components/schemas/PolicyImportRequest'
       responses:
         '200':
           description: Policy imported successfully
@@ -748,7 +755,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/Policy'
         '400':
-          description: Invalid policy document
+          description: Invalid policy document (schema validation failure)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyValidationError'
   /webhooks:
     get:
       summary: List Webhooks
@@ -934,6 +945,49 @@ paths:
           description: Insufficient permissions
         '404':
           description: Dead-letter entry not found
+  /sponsor/funding/forecast:
+    get:
+      summary: Get Sponsor Funding Forecast
+      description: >
+        Projects the sponsor account's funding needs over a forward horizon
+        based on recent transaction activity (fee-bump sponsorship and reserve
+        requirements). Amounts are decimal strings in XLM. Requires admin
+        authentication; unauthenticated callers receive 401 and callers without
+        admin permissions receive 403.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: horizonDays
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 90
+            default: 7
+          description: Number of days to forecast forward.
+        - name: lookbackDays
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 90
+            default: 30
+          description: Number of days of recent activity used as the forecast basis.
+      responses:
+        '200':
+          description: Sponsor funding forecast
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SponsorFundingForecast'
+        '400':
+          description: Invalid query parameter (e.g. out-of-range horizonDays or lookbackDays)
+        '401':
+          description: Missing or invalid admin credentials
+        '403':
+          description: Authenticated but not authorized for sponsor forecasts
   /sponsor/reserves/exposure:
     get:
       summary: Get Sponsor Reserve Exposure Report
@@ -1336,6 +1390,28 @@ components:
         - walletId
         - rules
         - createdAt
+    PolicyReasonCode:
+      type: string
+      description: >
+        Stable, machine-readable policy evaluation reason code for SDK
+        consumers. Codes are append-only: existing values are never renamed or
+        removed, and new codes may be added in future releases. Consumers should
+        treat unknown codes as a generic denial.
+      enum:
+        - POLICY_ALLOWED
+        - POLICY_NOT_FOUND
+        - SPEND_LIMIT_PER_TX_EXCEEDED
+        - SPEND_LIMIT_DAILY_EXCEEDED
+        - VELOCITY_LIMIT_EXCEEDED
+        - DESTINATION_NOT_ALLOWED
+        - MAX_OPERATIONS_EXCEEDED
+        - CONTRACT_NOT_ALLOWED
+        - CONTRACT_METHOD_NOT_ALLOWED
+        - SIMULATION_FAILED
+        - SIMULATION_RESOURCE_LIMIT_EXCEEDED
+        - INVALID_TRANSACTION
+        - EVALUATION_ERROR
+      example: SPEND_LIMIT_PER_TX_EXCEEDED
     RuleEvaluationResult:
       type: object
       description: Outcome of a dry-run policy evaluation. No state is mutated.
@@ -1344,6 +1420,8 @@ components:
           type: boolean
           description: Whether the transaction would be approved by the policy.
           example: true
+        reasonCode:
+          $ref: '#/components/schemas/PolicyReasonCode'
         matchedRules:
           type: array
           description: Rules that were evaluated and matched during the dry run.
@@ -1356,6 +1434,8 @@ components:
               passed:
                 type: boolean
                 example: true
+              reasonCode:
+                $ref: '#/components/schemas/PolicyReasonCode'
               reason:
                 type: string
                 nullable: true
@@ -1369,12 +1449,146 @@ components:
               type:
                 type: string
                 example: velocity
+              reasonCode:
+                $ref: '#/components/schemas/PolicyReasonCode'
               reason:
                 type: string
                 example: Velocity limit exceeded
       required:
         - allowed
+        - reasonCode
         - matchedRules
+    PolicyExportDocument:
+      type: object
+      description: Portable, schema-validated representation of a wallet policy.
+      properties:
+        schemaVersion:
+          type: string
+          description: Version of the export document schema.
+          example: "1.0"
+        walletId:
+          type: string
+          description: Stellar public key address of the wallet the policy belongs to.
+          example: GAD7654...
+        rules:
+          type: array
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/SpendLimitRule'
+              - $ref: '#/components/schemas/VelocityRule'
+              - $ref: '#/components/schemas/AllowlistRule'
+              - $ref: '#/components/schemas/MaxOperationsRule'
+              - $ref: '#/components/schemas/ContractAllowlistRule'
+        exportedAt:
+          type: string
+          format: date-time
+          description: Timestamp at which the document was exported.
+          example: "2024-05-01T12:34:56.000Z"
+      required:
+        - schemaVersion
+        - walletId
+        - rules
+    PolicyImportRequest:
+      type: object
+      description: Policy document submitted for import. Validated against the rule schemas.
+      properties:
+        schemaVersion:
+          type: string
+          description: Version of the export document schema. Unsupported versions are rejected.
+          example: "1.0"
+        walletId:
+          type: string
+          description: Stellar public key address of the wallet.
+          example: GAD7654...
+        rules:
+          type: array
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/SpendLimitRule'
+              - $ref: '#/components/schemas/VelocityRule'
+              - $ref: '#/components/schemas/AllowlistRule'
+              - $ref: '#/components/schemas/MaxOperationsRule'
+              - $ref: '#/components/schemas/ContractAllowlistRule'
+      required:
+        - walletId
+        - rules
+    PolicyValidationError:
+      type: object
+      description: Structured schema validation failure returned when a policy document cannot be imported.
+      properties:
+        error:
+          type: string
+          example: policy_validation_failed
+        message:
+          type: string
+          example: Policy document failed schema validation
+        issues:
+          type: array
+          items:
+            type: object
+            properties:
+              path:
+                type: string
+                description: JSON path of the offending field.
+                example: rules[0].maxPerTx
+              message:
+                type: string
+                example: must be a decimal string
+            required:
+              - path
+              - message
+      required:
+        - error
+        - message
+        - issues
+    SponsorFundingForecast:
+      type: object
+      description: >
+        Forward-looking sponsor funding forecast derived from recent transaction
+        activity. Amounts are decimal strings in XLM.
+      properties:
+        sponsorAddress:
+          type: string
+          description: Stellar public key address of the sponsor account.
+          example: GAD7654...
+        generatedAt:
+          type: string
+          format: date-time
+          description: Timestamp at which the forecast was generated.
+          example: "2024-05-01T12:34:56.000Z"
+        horizonDays:
+          type: integer
+          description: Number of days covered by the forecast.
+          example: 7
+        lookbackDays:
+          type: integer
+          description: Number of days of recent activity used as the basis.
+          example: 30
+        averageDailySpendXlm:
+          type: string
+          description: Average daily sponsor spend observed over the lookback window, in XLM.
+          example: "12.5000000"
+        projectedSpendXlm:
+          type: string
+          description: Projected sponsor spend over the forecast horizon, in XLM.
+          example: "87.5000000"
+        recommendedTopUpXlm:
+          type: string
+          description: Suggested top-up amount to cover the projected spend, in XLM.
+          example: "100.0000000"
+        sampleTransactions:
+          type: integer
+          description: Number of recent transactions used to compute the forecast.
+          example: 240
+      required:
+        - sponsorAddress
+        - generatedAt
+        - horizonDays
+        - lookbackDays
+        - averageDailySpendXlm
+        - projectedSpendXlm
+        - recommendedTopUpXlm
+        - sampleTransactions
     WebhookConfig:
       type: object
       description: Registered webhook configuration (secret is never returned).

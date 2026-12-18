@@ -48,6 +48,58 @@ export interface SponsorReconciliationResult {
   errors: Array<{ publicKey: string; message: string }>;
 }
 
+export interface SponsorTransactionActivity {
+  /** ISO timestamp of the transaction. */
+  timestamp: string;
+  /** Amount of XLM funded (sponsored) by the sponsor in this transaction. */
+  amountXlm: number;
+}
+
+export interface SponsorFundingForecastOpts {
+  /** Lookback window in milliseconds used to derive recent activity. Defaults to 24 hours. */
+  windowMs?: number;
+  /** Projection horizon in milliseconds. Defaults to `windowMs`. */
+  horizonMs?: number;
+  /** Minimum number of activity samples required before a forecast is produced. Defaults to 1. */
+  minSamples?: number;
+  /** Provider returning recent sponsor transaction activity. */
+  activityProvider?: () => SponsorTransactionActivity[] | Promise<SponsorTransactionActivity[]>;
+}
+
+export interface SponsorFundingForecast {
+  publicKey: string;
+  /** Start of the lookback window (ISO timestamp). */
+  windowStart: string;
+  /** End of the lookback window (ISO timestamp). */
+  windowEnd: string;
+  /** Number of valid activity samples considered. */
+  sampleCount: number;
+  /** Total XLM funded within the window. */
+  totalFundedXlm: number;
+  /** Average XLM funded per hour within the window. */
+  averagePerHourXlm: number;
+  /** Projected XLM needed over the horizon. */
+  projectedNeedXlm: number;
+  /** Current on-chain balance in XLM, when available. */
+  currentBalanceXlm?: number;
+  /** Projected balance after the horizon (currentBalanceXlm - projectedNeedXlm), when available. */
+  projectedBalanceXlm?: number;
+  /** True when there was insufficient or no history to produce a meaningful forecast. */
+  insufficientHistory: boolean;
+  /** True when the projected balance falls below the account's minimum threshold. */
+  belowThreshold: boolean;
+  /** Threshold used for the belowThreshold check. */
+  thresholdXlm: number;
+  timestamp: string;
+}
+
+export interface SponsorFundingForecastResult {
+  checkedAt: string;
+  forecasts: SponsorFundingForecast[];
+  /** Accounts whose forecast could not be produced. */
+  errors: Array<{ publicKey: string; message: string }>;
+}
+
 export interface SponsorMonitorOpts {
   client: StellarClient;
   sponsorPublicKey: string;
@@ -60,6 +112,8 @@ export interface SponsorMonitorOpts {
   sponsorAccounts?: SponsorAccountConfig[];
   /** Optional periodic reconciliation against internal sponsorship records. */
   reconciliation?: SponsorReconciliationOpts;
+  /** Optional funding forecast configuration derived from recent transaction activity. */
+  forecast?: SponsorFundingForecastOpts;
 }
 
 export interface CheckBalanceResult {
@@ -93,6 +147,8 @@ export class SponsorMonitorService {
     Pick<SponsorReconciliationOpts, "enabled" | "intervalMs" | "toleranceXlm">
   > &
     Pick<SponsorReconciliationOpts, "recordProvider" | "onDiscrepancy">;
+  private forecast: Required<Pick<SponsorFundingForecastOpts, "windowMs" | "horizonMs" | "minSamples">> &
+    Pick<SponsorFundingForecastOpts, "activityProvider">;
 
   constructor(opts: SponsorMonitorOpts) {
     this.client = opts.client;
@@ -136,6 +192,29 @@ export class SponsorMonitorService {
       toleranceXlm: Number.isFinite(tolerance) && tolerance >= 0 ? tolerance : 0,
       recordProvider: reconciliation.recordProvider,
       onDiscrepancy: reconciliation.onDiscrepancy,
+    };
+
+    const forecast = opts.forecast ?? {};
+    const defaultWindowMs = 24 * 60 * 60 * 1000;
+    const windowMs =
+      forecast.windowMs !== undefined && Number.isFinite(forecast.windowMs) && forecast.windowMs > 0
+        ? forecast.windowMs
+        : defaultWindowMs;
+    const horizonMs =
+      forecast.horizonMs !== undefined && Number.isFinite(forecast.horizonMs) && forecast.horizonMs > 0
+        ? forecast.horizonMs
+        : windowMs;
+    const minSamples =
+      forecast.minSamples !== undefined &&
+      Number.isFinite(forecast.minSamples) &&
+      forecast.minSamples >= 0
+        ? Math.floor(forecast.minSamples)
+        : 1;
+    this.forecast = {
+      windowMs,
+      horizonMs,
+      minSamples,
+      activityProvider: forecast.activityProvider,
     };
   }
 
@@ -276,6 +355,90 @@ export class SponsorMonitorService {
     }
 
     return { checkedAt, discrepancies, errors };
+  }
+
+  /**
+   * Forecast sponsor funding needs from recent transaction activity.
+   * Never throws: provider and per-account load failures are captured in the result.
+   * When no activity provider is configured, or history is empty/insufficient, the
+   * forecast is returned with `insufficientHistory: true` and zeroed projections.
+   */
+  async forecastFunding(): Promise<SponsorFundingForecastResult> {
+    const now = new Date();
+    const checkedAt = now.toISOString();
+    const forecasts: SponsorFundingForecast[] = [];
+    const errors: Array<{ publicKey: string; message: string }> = [];
+
+    let activity: SponsorTransactionActivity[] = [];
+    if (this.forecast.activityProvider) {
+      try {
+        activity = (await this.forecast.activityProvider()) ?? [];
+      } catch (err) {
+        logger.error({ err }, "[SponsorMonitorService] Failed to load sponsor transaction activity");
+        activity = [];
+      }
+    }
+
+    const windowEndMs = now.getTime();
+    const windowStartMs = windowEndMs - this.forecast.windowMs;
+    const windowStart = new Date(windowStartMs).toISOString();
+
+    const validActivity = activity.filter((entry) => {
+      if (!entry || typeof entry.timestamp !== "string") return false;
+      const ts = Date.parse(entry.timestamp);
+      if (!Number.isFinite(ts)) return false;
+      if (!Number.isFinite(entry.amountXlm) || entry.amountXlm < 0) return false;
+      return ts >= windowStartMs && ts <= windowEndMs;
+    });
+
+    const totalFundedXlm = validActivity.reduce((sum, entry) => sum + entry.amountXlm, 0);
+    const windowHours = this.forecast.windowMs / (60 * 60 * 1000);
+    const averagePerHourXlm = windowHours > 0 ? totalFundedXlm / windowHours : 0;
+    const horizonHours = this.forecast.horizonMs / (60 * 60 * 1000);
+    const projectedNeedXlm = averagePerHourXlm * horizonHours;
+    const insufficientHistory = validActivity.length < this.forecast.minSamples;
+
+    for (const state of this.accounts.values()) {
+      const publicKey = state.publicKey;
+      const thresholdXlm = state.minBalanceXlm;
+      let currentBalanceXlm: number | undefined;
+      try {
+        const account = await this.client.horizon.loadAccount(publicKey);
+        const nativeBalanceLine = account.balances.find((b) => b.asset_type === "native");
+        currentBalanceXlm = nativeBalanceLine ? parseFloat(nativeBalanceLine.balance) : 0;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        errors.push({ publicKey, message });
+        logger.error(
+          { err, publicKey },
+          "[SponsorMonitorService] Error loading sponsor account for forecast",
+        );
+      }
+
+      const effectiveNeed = insufficientHistory ? 0 : projectedNeedXlm;
+      const projectedBalanceXlm =
+        currentBalanceXlm !== undefined ? currentBalanceXlm - effectiveNeed : undefined;
+      const belowThreshold =
+        projectedBalanceXlm !== undefined ? projectedBalanceXlm < thresholdXlm : false;
+
+      forecasts.push({
+        publicKey,
+        windowStart,
+        windowEnd: checkedAt,
+        sampleCount: validActivity.length,
+        totalFundedXlm,
+        averagePerHourXlm,
+        projectedNeedXlm: effectiveNeed,
+        currentBalanceXlm,
+        projectedBalanceXlm,
+        insufficientHistory,
+        belowThreshold,
+        thresholdXlm,
+        timestamp: checkedAt,
+      });
+    }
+
+    return { checkedAt, forecasts, errors };
   }
 
   private async checkAccountBalance(publicKey: string): Promise<CheckBalanceResult> {

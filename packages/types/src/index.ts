@@ -283,6 +283,91 @@ export type { ContractAllowlistRule } from "./policy.js";
 export type { PolicyStore } from "./policy.js";
 
 /**
+ * Stable machine-readable reason codes returned when a policy evaluation
+ * rejects an intent. Consumers can branch on these values without parsing
+ * human-readable messages.
+ *
+ * @example
+ * ```ts
+ * const code: PolicyReasonCode = "POLICY_SPEND_LIMIT_EXCEEDED";
+ * ```
+ */
+export type { PolicyReasonCode } from "./policy.js";
+
+/**
+ * Structured result of evaluating a policy against an intent, including the
+ * stable reason code and the rule that produced it.
+ *
+ * @example
+ * ```ts
+ * const result: PolicyEvaluationResult = {
+ *   allowed: false,
+ *   reasonCode: "POLICY_SPEND_LIMIT_EXCEEDED",
+ *   ruleType: "spend-limit",
+ * };
+ * ```
+ */
+export type { PolicyEvaluationResult } from "./policy.js";
+
+/**
+ * Versioned, schema-validated representation of a policy suitable for export
+ * and import across environments.
+ *
+ * @example
+ * ```ts
+ * const payload: PolicyExportPayload = {
+ *   schemaVersion: 1,
+ *   exportedAt: Date.now(),
+ *   policy,
+ * };
+ * ```
+ */
+export type { PolicyExportPayload } from "./policy.js";
+
+/**
+ * Result of importing a policy from an exported payload.
+ *
+ * @example
+ * ```ts
+ * const result: PolicyImportResult = {
+ *   policy,
+ *   schemaVersion: 1,
+ * };
+ * ```
+ */
+export type { PolicyImportResult } from "./policy.js";
+
+/**
+ * Metadata describing a previously approved policy version that can be
+ * restored via rollback.
+ *
+ * @example
+ * ```ts
+ * const version: PolicyVersionMetadata = {
+ *   version: 2,
+ *   policyId: "default",
+ *   approvedAt: Date.now(),
+ *   approvedBy: "G...",
+ * };
+ * ```
+ */
+export type { PolicyVersionMetadata } from "./policy.js";
+
+/**
+ * Result of rolling a policy back to a previously approved version.
+ *
+ * @example
+ * ```ts
+ * const result: PolicyRollbackResult = {
+ *   policy,
+ *   restoredVersion: 1,
+ *   previousVersion: 2,
+ * };
+ * ```
+ */
+export type { PolicyRollbackResult } from "./policy.js";
+
+/**
  * A signer capable of signing transactions or payloads.
  *
  * @example

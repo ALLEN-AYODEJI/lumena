@@ -13,6 +13,7 @@ import type {
   FeeLimitRule,
   ContractAllowlistRule,
 } from "@lumen/types";
+import type { PolicyReasonCode } from "@lumen/types";
 import { validateTimeBounds } from "@lumen/core";
 
 export interface EvaluateOpts {
@@ -33,6 +34,8 @@ export interface EvaluateAuthEntryOpts {
 export interface EvaluateResult {
   approved: boolean;
   reason?: string;
+  /** Stable machine-readable reason code; undefined when approved. */
+  reasonCode?: PolicyReasonCode;
 }
 
 export interface RuleEvaluationResult {
@@ -40,6 +43,8 @@ export interface RuleEvaluationResult {
   type: PolicyRule["type"];
   approved: boolean;
   reason?: string;
+  /** Stable machine-readable reason code; undefined when approved. */
+  reasonCode?: PolicyReasonCode;
   /** Remaining allowance after this rule is applied, when applicable. */
   remaining?: {
     /** Remaining velocity transactions within the window. */
@@ -54,6 +59,8 @@ export interface RuleEvaluationResult {
 export interface EvaluateWithDetailsResult {
   approved: boolean;
   reason?: string;
+  /** Stable machine-readable reason code; undefined when approved. */
+  reasonCode?: PolicyReasonCode;
   results: RuleEvaluationResult[];
 }
 
@@ -64,6 +71,8 @@ export interface PolicyTraceEntry {
   inputs: Record<string, unknown>;
   outcome: "approved" | "rejected";
   reason?: string;
+  /** Stable machine-readable reason code; undefined when approved. */
+  reasonCode?: PolicyReasonCode;
 }
 
 export interface PolicyTrace {
@@ -333,8 +342,15 @@ export class PolicyEngine {
   }
 
   evaluate(opts: EvaluateOpts): EvaluateResult {
-    const { approved, reason } = this.evaluateWithAudit(opts);
-    return reason === undefined ? { approved } : { approved, reason };
+    const { approved, reason, reasonCode } = this.evaluateWithAudit(opts);
+    const result: EvaluateResult = { approved };
+    if (reason !== undefined) {
+      result.reason = reason;
+    }
+    if (reasonCode !== undefined) {
+      result.reasonCode = reasonCode;
+    }
+    return result;
   }
 
   /**
@@ -348,7 +364,12 @@ export class PolicyEngine {
   evaluateDryRun(opts: EvaluateOpts): EvaluateWithDetailsResult {
     try {
       if (!opts || typeof opts !== "object") {
-        return { approved: false, reason: "Malformed evaluation options", results: [] };
+        return {
+          approved: false,
+          reason: "Malformed evaluation options",
+          reasonCode: "MALFORMED_OPTIONS",
+          results: [],
+        };
       }
 
       const policy = this.policies.get(opts.walletAddress);
@@ -360,12 +381,18 @@ export class PolicyEngine {
           reason: approved
             ? undefined
             : `No policy found for wallet ${opts.walletAddress}`,
+          reasonCode: approved ? undefined : "NO_POLICY",
           results: [],
         };
       }
 
       if (!Array.isArray(policy.rules)) {
-        return { approved: false, reason: "Policy has malformed rules", results: [] };
+        return {
+          approved: false,
+          reason: "Policy has malformed rules",
+          reasonCode: "MALFORMED_POLICY",
+          results: [],
+        };
       }
 
       return this.evaluateWithDetails(opts);
@@ -373,6 +400,7 @@ export class PolicyEngine {
       return {
         approved: false,
         reason: `Policy evaluation failed closed: ${err instanceof Error ? err.message : String(err)}`,
+        reasonCode: "EVALUATION_ERROR",
         results: [],
       };
     }
@@ -386,6 +414,7 @@ export class PolicyEngine {
         return {
           approved: false,
           reason: "Malformed evaluation options",
+          reasonCode: "MALFORMED_OPTIONS",
           rulesEvaluated,
           trace: trace.finish(),
         };
@@ -394,12 +423,13 @@ export class PolicyEngine {
       const policy = this.policies.get(opts.walletAddress);
 
       if (!policy) {
+        const approved = this.defaultPolicy === "allow";
         return {
-          approved: this.defaultPolicy === "allow",
-          reason:
-            this.defaultPolicy === "deny"
-              ? `No policy found for wallet ${opts.walletAddress}`
-              : undefined,
+          approved,
+          reason: approved
+            ? undefined
+            : `No policy found for wallet ${opts.walletAddress}`,
+          reasonCode: approved ? undefined : "NO_POLICY",
           rulesEvaluated,
           trace: trace.finish(),
         };
@@ -409,6 +439,7 @@ export class PolicyEngine {
         return {
           approved: false,
           reason: "Policy has malformed rules",
+          reasonCode: "MALFORMED_POLICY",
           rulesEvaluated,
           trace: trace.finish(),
         };
@@ -430,6 +461,7 @@ export class PolicyEngine {
       return {
         approved: false,
         reason: `Policy evaluation failed closed: ${err instanceof Error ? err.message : String(err)}`,
+        reasonCode: "EVALUATION_ERROR",
         rulesEvaluated,
         trace: trace.finish(),
       };
@@ -474,6 +506,9 @@ export class PolicyEngine {
         };
         if (result.reason !== undefined) {
           entry.reason = result.reason;
+        }
+        if (result.reasonCode !== undefined) {
+          entry.reasonCode = result.reasonCode;
         }
         entries.push(entry);
       },
@@ -555,7 +590,11 @@ export class PolicyEngine {
   private evaluateRule(rule: PolicyRule, opts: EvaluateOpts): EvaluateResult {
     try {
       if (!rule || typeof rule !== "object" || typeof rule.type !== "string") {
-        return { approved: false, reason: "Malformed policy rule" };
+        return {
+          approved: false,
+          reason: "Malformed policy rule",
+          reasonCode: "MALFORMED_RULE",
+        };
       }
 
       switch (rule.type) {
@@ -580,12 +619,17 @@ export class PolicyEngine {
         case "contract_allowlist":
           return this.evaluateContractAllowlist(rule as ContractAllowlistRule, opts);
         default:
-          return { approved: false, reason: `Unknown policy rule type: ${rule.type}` };
+          return {
+            approved: false,
+            reason: `Unknown policy rule type: ${rule.type}`,
+            reasonCode: "UNKNOWN_RULE_TYPE",
+          };
       }
     } catch (err) {
       return {
         approved: false,
         reason: `Rule evaluation failed closed: ${err instanceof Error ? err.message : String(err)}`,
+        reasonCode: "EVALUATION_ERROR",
       };
     }
   }
@@ -618,12 +662,14 @@ export class PolicyEngine {
         reason: approved
           ? undefined
           : `No policy found for wallet ${opts.walletAddress}`,
+        reasonCode: approved ? undefined : "NO_POLICY",
         results: [],
       };
     }
 
     const results: RuleEvaluationResult[] = [];
     let firstFailure: string | undefined;
+    let firstFailureCode: PolicyReasonCode | undefined;
 
     policy.rules.forEach((rule, index) => {
       const result = this.evaluateRuleDryRun(rule, opts);
@@ -632,12 +678,14 @@ export class PolicyEngine {
         type: rule.type,
         approved: result.approved,
         reason: result.reason,
+        reasonCode: result.reasonCode,
         remaining: result.remaining,
       };
       results.push(entry);
 
       if (!result.approved && firstFailure === undefined) {
         firstFailure = result.reason;
+        firstFailureCode = result.reasonCode;
       }
     });
 
@@ -645,6 +693,7 @@ export class PolicyEngine {
     return {
       approved,
       reason: approved ? undefined : firstFailure,
+      reasonCode: approved ? undefined : firstFailureCode,
       results,
     };
   }
@@ -656,10 +705,19 @@ export class PolicyEngine {
   private evaluateRuleDryRun(
     rule: PolicyRule,
     opts: EvaluateOpts,
-  ): { approved: boolean; reason?: string; remaining?: RuleEvaluationResult["remaining"] } {
+  ): {
+    approved: boolean;
+    reason?: string;
+    reasonCode?: PolicyReasonCode;
+    remaining?: RuleEvaluationResult["remaining"];
+  } {
     try {
       if (!rule || typeof rule !== "object" || typeof rule.type !== "string") {
-        return { approved: false, reason: "Malformed policy rule" };
+        return {
+          approved: false,
+          reason: "Malformed policy rule",
+          reasonCode: "MALFORMED_RULE",
+        };
       }
 
       switch (rule.type) {
@@ -673,13 +731,18 @@ export class PolicyEngine {
           // Route through the non-recording internal helpers so that no
           // tracking state is mutated during a dry run.
           const result = this.evaluateRuleNonRecording(rule, opts);
-          return { approved: result.approved, reason: result.reason };
+          return {
+            approved: result.approved,
+            reason: result.reason,
+            reasonCode: result.reasonCode,
+          };
         }
       }
     } catch (err) {
       return {
         approved: false,
         reason: `Rule evaluation failed closed: ${err instanceof Error ? err.message : String(err)}`,
+        reasonCode: "EVALUATION_ERROR",
       };
     }
   }
@@ -705,7 +768,12 @@ export class PolicyEngine {
   private evaluateVelocityDryRun(
     rule: VelocityRule,
     opts: EvaluateOpts,
-  ): { approved: boolean; reason?: string; remaining?: RuleEvaluationResult["remaining"] } {
+  ): {
+    approved: boolean;
+    reason?: string;
+    reasonCode?: PolicyReasonCode;
+    remaining?: RuleEvaluationResult["remaining"];
+  } {
     const { walletAddress } = opts;
     const txTimes = this.velocityTracking.get(walletAddress) ?? [];
 
@@ -721,6 +789,7 @@ export class PolicyEngine {
       return {
         approved: false,
         reason: `Too many transactions (${projectedCount}) in ${rule.windowMinutes}-minute window (max: ${rule.maxTransactions})`,
+        reasonCode: "VELOCITY_EXCEEDED",
         remaining: { velocityRemaining },
       };
     }
@@ -731,7 +800,12 @@ export class PolicyEngine {
   private evaluateSpendLimitDryRun(
     rule: SpendLimit,
     opts: EvaluateOpts,
-  ): { approved: boolean; reason?: string; remaining?: RuleEvaluationResult["remaining"] } {
+  ): {
+    approved: boolean;
+    reason?: string;
+    reasonCode?: PolicyReasonCode;
+    remaining?: RuleEvaluationResult["remaining"];
+  } {
     const { walletAddress } = opts;
     const targetAsset = this.getAssetIdentifier(rule.asset);
 
@@ -774,6 +848,7 @@ export class PolicyEngine {
       return {
         approved: false,
         reason: `Transaction spending ${txAmount} exceeds per-tx limit ${rule.maxPerTx}`,
+        reasonCode: "SPEND_LIMIT_PER_TX_EXCEEDED",
       };
     }
 
@@ -788,6 +863,7 @@ export class PolicyEngine {
       return {
         approved: false,
         reason: `Daily spending ${projectedDaily} exceeds limit ${rule.maxDaily}`,
+        reasonCode: "SPEND_LIMIT_DAILY_EXCEEDED",
         remaining: { spendRemaining: spendRemaining.toString() },
       };
     }
@@ -801,12 +877,21 @@ export class PolicyEngine {
   private evaluateSessionKeyDryRun(
     rule: SessionKeyPolicyRule,
     opts: EvaluateOpts,
-  ): { approved: boolean; reason?: string; remaining?: RuleEvaluationResult["remaining"] } {
+  ): {
+    approved: boolean;
+    reason?: string;
+    reasonCode?: PolicyReasonCode;
+    remaining?: RuleEvaluationResult["remaining"];
+  } {
     const now = Date.now();
     const expiryMs = rule.expiresAt < 1e11 ? rule.expiresAt * 1000 : rule.expiresAt;
 
     if (now > expiryMs) {
-      return { approved: false, reason: `Session key ${rule.sessionPublicKey} has expired` };
+      return {
+        approved: false,
+        reason: `Session key ${rule.sessionPublicKey} has expired`,
+        reasonCode: "SESSION_KEY_EXPIRED",
+      };
     }
 
     const paymentOp = opts.transaction.operations.find(
@@ -823,6 +908,7 @@ export class PolicyEngine {
       return {
         approved: false,
         reason: `Session key spend cap exceeded (${projectedSpend} > ${maxSpend})`,
+        reasonCode: "SESSION_KEY_SPEND_EXCEEDED",
         remaining: { sessionSpendRemaining: sessionSpendRemaining.toString() },
       };
     }
@@ -850,7 +936,11 @@ export class PolicyEngine {
     const maxPerTx = this.parseAmount(rule.maxPerTx);
     const maxDaily = this.parseAmount(rule.maxDaily);
     if (maxPerTx === null || maxDaily === null) {
-      return { approved: false, reason: "Spend limit rule has malformed limits" };
+      return {
+        approved: false,
+        reason: "Spend limit rule has malformed limits",
+        reasonCode: "MALFORMED_RULE",
+      };
     }
 
     let txAmount = 0;
@@ -877,7 +967,11 @@ export class PolicyEngine {
       if (opAssetId === targetAsset) {
         const amount = this.parseAmount((typedOp as { amount: string }).amount);
         if (amount === null) {
-          return { approved: false, reason: "Transaction contains a malformed amount" };
+          return {
+            approved: false,
+            reason: "Transaction contains a malformed amount",
+            reasonCode: "MALFORMED_AMOUNT",
+          };
         }
         txAmount += amount;
         matchedOps++;
@@ -892,6 +986,7 @@ export class PolicyEngine {
       return {
         approved: false,
         reason: `Transaction spending ${txAmount} exceeds per-tx limit ${rule.maxPerTx}`,
+        reasonCode: "SPEND_LIMIT_PER_TX_EXCEEDED",
       };
     }
 
@@ -904,6 +999,7 @@ export class PolicyEngine {
       return {
         approved: false,
         reason: `Daily spending ${dailyTotal + txAmount} exceeds limit ${rule.maxDaily}`,
+        reasonCode: "SPEND_LIMIT_DAILY_EXCEEDED",
       };
     }
 
@@ -969,7 +1065,11 @@ export class PolicyEngine {
       !Number.isFinite(rule.maxTransactions) ||
       rule.windowMinutes < 0
     ) {
-      return { approved: false, reason: "Velocity rule has malformed parameters" };
+      return {
+        approved: false,
+        reason: "Velocity rule has malformed parameters",
+        reasonCode: "MALFORMED_RULE",
+      };
     }
 
     const txTimes = this.velocityTracking.get(walletAddress) ?? [];
@@ -986,6 +1086,7 @@ export class PolicyEngine {
       return {
         approved: false,
         reason: `Too many transactions (${projectedCount}) in ${rule.windowMinutes}-minute window (max: ${rule.maxTransactions})`,
+        reasonCode: "VELOCITY_EXCEEDED",
       };
     }
 
@@ -1002,7 +1103,11 @@ export class PolicyEngine {
 
   private evaluateAllowlist(rule: AllowlistRule, opts: EvaluateOpts): EvaluateResult {
     if (!Array.isArray(rule.destinations)) {
-      return { approved: false, reason: "Allowlist rule has malformed destinations" };
+      return {
+        approved: false,
+        reason: "Allowlist rule has malformed destinations",
+        reasonCode: "MALFORMED_RULE",
+      };
     }
 
     for (const op of this.getOperations(opts)) {
@@ -1012,6 +1117,7 @@ export class PolicyEngine {
           return {
             approved: false,
             reason: `Destination ${destination} is not on the allowlist`,
+            reasonCode: "DESTINATION_NOT_ALLOWED",
           };
         }
       }
@@ -1022,7 +1128,11 @@ export class PolicyEngine {
 
   private evaluateBlocklist(rule: BlocklistRule, opts: EvaluateOpts): EvaluateResult {
     if (!Array.isArray(rule.destinations)) {
-      return { approved: false, reason: "Blocklist rule has malformed destinations" };
+      return {
+        approved: false,
+        reason: "Blocklist rule has malformed destinations",
+        reasonCode: "MALFORMED_RULE",
+      };
     }
 
     for (const op of this.getOperations(opts)) {
@@ -1032,6 +1142,7 @@ export class PolicyEngine {
           return {
             approved: false,
             reason: `Destination ${destination} is on the blocklist`,
+            reasonCode: "DESTINATION_BLOCKED",
           };
         }
       }
@@ -1042,7 +1153,11 @@ export class PolicyEngine {
 
   private evaluateAssetAllowlist(rule: AssetAllowlistRule, opts: EvaluateOpts): EvaluateResult {
     if (!Array.isArray(rule.assets)) {
-      return { approved: false, reason: "Asset allowlist rule has malformed assets" };
+      return {
+        approved: false,
+        reason: "Asset allowlist rule has malformed assets",
+        reasonCode: "MALFORMED_RULE",
+      };
     }
 
     for (const op of this.getOperations(opts)) {
@@ -1063,6 +1178,7 @@ export class PolicyEngine {
           return {
             approved: false,
             reason: `Asset ${identifier} is not on the allowlist`,
+            reasonCode: "ASSET_NOT_ALLOWED",
           };
         }
       }
@@ -1083,13 +1199,21 @@ export class PolicyEngine {
     const now = Date.now();
 
     if (!Number.isFinite(rule.expiresAt)) {
-      return { approved: false, reason: "Session key rule has malformed expiry" };
+      return {
+        approved: false,
+        reason: "Session key rule has malformed expiry",
+        reasonCode: "MALFORMED_RULE",
+      };
     }
 
     const expiryMs = rule.expiresAt < 1e11 ? rule.expiresAt * 1000 : rule.expiresAt;
 
     if (now > expiryMs) {
-      return { approved: false, reason: `Session key ${rule.sessionPublicKey} has expired` };
+      return {
+        approved: false,
+        reason: `Session key ${rule.sessionPublicKey} has expired`,
+        reasonCode: "SESSION_KEY_EXPIRED",
+      };
     }
 
     const paymentOp = this.getOperations(opts).find(
@@ -1100,7 +1224,11 @@ export class PolicyEngine {
     if (paymentOp) {
       const parsed = this.parseAmount(paymentOp.amount);
       if (parsed === null) {
-        return { approved: false, reason: "Session key transaction has a malformed amount" };
+        return {
+          approved: false,
+          reason: "Session key transaction has a malformed amount",
+          reasonCode: "MALFORMED_AMOUNT",
+        };
       }
       txAmount = parsed;
     }
@@ -1108,13 +1236,18 @@ export class PolicyEngine {
     const currentSpend = this.sessionSpendTracking.get(rule.sessionPublicKey) ?? 0;
     const maxSpend = this.parseAmount(rule.maxSpend);
     if (maxSpend === null) {
-      return { approved: false, reason: "Session key rule has malformed spend cap" };
+      return {
+        approved: false,
+        reason: "Session key rule has malformed spend cap",
+        reasonCode: "MALFORMED_RULE",
+      };
     }
 
     if (currentSpend + txAmount > maxSpend) {
       return {
         approved: false,
         reason: `Session key spend cap exceeded (${currentSpend + txAmount} > ${maxSpend})`,
+        reasonCode: "SESSION_KEY_SPEND_EXCEEDED",
       };
     }
 

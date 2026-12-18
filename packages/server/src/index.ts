@@ -5,8 +5,15 @@ export {
   type CheckBalanceResult,
   type SponsorMonitorOpts,
 } from "./fee-sponsor/monitor.js";
-export { PolicyEngine } from "./policy/engine.js";
-export { InMemoryPolicyStore, RedisPolicyStore, FilePolicyStore } from "./policy/store.js";
+export { PolicyEngine, type PolicyEvaluationReasonCode } from "./policy/engine.js";
+export {
+  InMemoryPolicyStore,
+  RedisPolicyStore,
+  FilePolicyStore,
+  type PolicyExportBundle,
+  type PolicyImportResult,
+  type PolicyRollbackResult,
+} from "./policy/store.js";
 export {
   LedgerIngestionWorker,
   type LedgerIngestOpts,
@@ -14,6 +21,12 @@ export {
   type LedgerTransactionUpdate,
 } from "./ledger/ingest.js";
 export { SponsorRefillService, type SponsorRefillOpts } from "./fee-sponsor/refill.js";
+export {
+  SponsorFundingForecastService,
+  type SponsorFundingForecastOpts,
+  type SponsorFundingForecast,
+  type SponsorFundingForecastWindow,
+} from "./fee-sponsor/forecast.js";
 export {
   SponsorReserveService,
   SponsorReserveExposureError,

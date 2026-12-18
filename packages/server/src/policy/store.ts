@@ -13,6 +13,12 @@ export interface PolicyVersion {
   author: string;
   timestamp: number;
   policy: Policy;
+  /**
+   * Whether this version has been approved and is therefore eligible as a
+   * rollback target (#655). Defaults to `true` for backwards compatibility
+   * with snapshots created before approval tracking existed.
+   */
+  approved?: boolean;
 }
 
 /**
@@ -23,6 +29,66 @@ export interface PolicyExport {
   version: number;
   createdAt: string;
   rules: Policy["rules"];
+}
+
+/** Schema version emitted by {@link toExport} and accepted by {@link fromExport}. */
+export const POLICY_EXPORT_SCHEMA_VERSION = 1;
+
+/** Error thrown when an imported policy payload fails schema validation. */
+export class PolicyImportValidationError extends Error {
+  readonly issues: string[];
+
+  constructor(issues: string[]) {
+    super(`Invalid policy export: ${issues.join("; ")}`);
+    this.name = "PolicyImportValidationError";
+    this.issues = issues;
+  }
+}
+
+/** Error thrown when a rollback target is missing or not approved. */
+export class PolicyRollbackError extends Error {
+  readonly code: "NOT_FOUND" | "NOT_APPROVED" | "INVALID_VERSION";
+
+  constructor(code: "NOT_FOUND" | "NOT_APPROVED" | "INVALID_VERSION", message: string) {
+    super(message);
+    this.name = "PolicyRollbackError";
+    this.code = code;
+  }
+}
+
+/** Audit/telemetry event emitted for policy export, import and rollback. */
+export interface PolicyAuditEvent {
+  action: "export" | "import" | "rollback";
+  policyId: string;
+  author?: string;
+  version?: number;
+  targetVersion?: number;
+  timestamp: number;
+}
+
+export type PolicyAuditHandler = (event: PolicyAuditEvent) => void;
+
+const auditHandlers = new Set<PolicyAuditHandler>();
+
+/**
+ * Registers a global audit/telemetry listener for policy lifecycle events.
+ * Returns an unsubscribe function.
+ */
+export function onPolicyAudit(handler: PolicyAuditHandler): () => void {
+  auditHandlers.add(handler);
+  return () => {
+    auditHandlers.delete(handler);
+  };
+}
+
+function emitPolicyAudit(event: PolicyAuditEvent): void {
+  for (const handler of auditHandlers) {
+    try {
+      handler(event);
+    } catch {
+      // Audit listeners must never break policy operations.
+    }
+  }
 }
 
 function clonePolicy(policy: Policy): Policy {
@@ -40,25 +106,65 @@ function toExport(policy: Policy): PolicyExport {
   };
 }
 
+/**
+ * Validates an untrusted export payload against the shared export schema and
+ * returns a normalised {@link Policy}. Throws {@link PolicyImportValidationError}
+ * with a list of issues when the payload is invalid.
+ */
 function fromExport(data: unknown): Policy {
-  if (!data || typeof data !== "object") {
-    throw new Error("Invalid policy JSON: expected an object");
+  const issues: string[] = [];
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new PolicyImportValidationError(["expected an object"]);
   }
   const obj = data as Record<string, unknown>;
-  if (typeof obj.walletId !== "string" || !obj.walletId) {
-    throw new Error("Invalid policy JSON: missing walletId");
+  if (typeof obj.walletId !== "string" || !obj.walletId.trim()) {
+    issues.push("missing or invalid walletId");
   }
-  if (!obj.rules || typeof obj.rules !== "object") {
-    throw new Error("Invalid policy JSON: missing rules");
+  if (!obj.rules || typeof obj.rules !== "object" || Array.isArray(obj.rules)) {
+    issues.push("missing or invalid rules");
   }
-  const createdAt =
-    typeof obj.createdAt === "string" && obj.createdAt ? new Date(obj.createdAt) : new Date();
+  if (obj.version !== undefined) {
+    if (typeof obj.version !== "number" || !Number.isFinite(obj.version) || obj.version < 1) {
+      issues.push("version must be a positive number");
+    }
+  }
+  let createdAt = new Date();
+  if (obj.createdAt !== undefined) {
+    if (typeof obj.createdAt !== "string" || !obj.createdAt) {
+      issues.push("createdAt must be a non-empty ISO date string");
+    } else {
+      const parsed = new Date(obj.createdAt);
+      if (Number.isNaN(parsed.getTime())) {
+        issues.push("createdAt is not a valid date");
+      } else {
+        createdAt = parsed;
+      }
+    }
+  }
+  if (issues.length > 0) {
+    throw new PolicyImportValidationError(issues);
+  }
   return {
-    walletId: obj.walletId,
+    walletId: (obj.walletId as string).trim(),
     version: typeof obj.version === "number" ? obj.version : 1,
     createdAt,
     rules: obj.rules as Policy["rules"],
   };
+}
+
+function parseImportPayload(json: string | unknown): unknown {
+  if (typeof json !== "string") return json;
+  try {
+    return JSON.parse(json);
+  } catch (err) {
+    throw new PolicyImportValidationError([
+      `malformed JSON: ${err instanceof Error ? err.message : String(err)}`,
+    ]);
+  }
+}
+
+function isVersionApproved(version: PolicyVersion): boolean {
+  return version.approved !== false;
 }
 
 export class InMemoryPolicyStore implements PolicyStore {
@@ -81,7 +187,11 @@ export class InMemoryPolicyStore implements PolicyStore {
     await this.savePolicyVersion(policy, author);
   }
 
-  async savePolicyVersion(policy: Policy, author: string = "system"): Promise<PolicyVersion> {
+  async savePolicyVersion(
+    policy: Policy,
+    author: string = "system",
+    approved: boolean = true,
+  ): Promise<PolicyVersion> {
     const existing = this.versions.get(policy.walletId) ?? [];
     const nextVersion =
       existing.length > 0 ? existing[existing.length - 1].version + 1 : policy.version || 1;
@@ -91,6 +201,7 @@ export class InMemoryPolicyStore implements PolicyStore {
       author,
       timestamp: Date.now(),
       policy: clonePolicy(policy),
+      approved,
     };
     existing.push(snapshot);
     this.versions.set(policy.walletId, existing);
@@ -111,31 +222,70 @@ export class InMemoryPolicyStore implements PolicyStore {
     targetVersion: number,
     author: string = "system",
   ): Promise<Policy | null> {
+    if (!Number.isInteger(targetVersion) || targetVersion < 1) {
+      throw new PolicyRollbackError(
+        "INVALID_VERSION",
+        `Invalid rollback target version: ${targetVersion}`,
+      );
+    }
     const target = await this.getPolicyVersion(policyId, targetVersion);
-    if (!target) return null;
+    if (!target) {
+      throw new PolicyRollbackError(
+        "NOT_FOUND",
+        `Policy version ${targetVersion} not found for ${policyId}`,
+      );
+    }
+    if (!isVersionApproved(target)) {
+      throw new PolicyRollbackError(
+        "NOT_APPROVED",
+        `Policy version ${targetVersion} for ${policyId} has not been approved`,
+      );
+    }
     const restored = clonePolicy(target.policy);
     restored.walletId = policyId;
     const list = this.versions.get(policyId) ?? [];
     restored.version = list.length > 0 ? list[list.length - 1].version + 1 : targetVersion + 1;
     this.policies.set(policyId, restored);
     await this.savePolicyVersion(restored, author);
+    emitPolicyAudit({
+      action: "rollback",
+      policyId,
+      author,
+      version: restored.version,
+      targetVersion,
+      timestamp: Date.now(),
+    });
     return restored;
   }
 
   async exportPolicy(policyId: string): Promise<PolicyExport | null> {
     const policy = this.policies.get(policyId);
     if (!policy) return null;
-    return toExport(policy);
+    const exported = toExport(policy);
+    emitPolicyAudit({
+      action: "export",
+      policyId,
+      version: exported.version,
+      timestamp: Date.now(),
+    });
+    return exported;
   }
 
   async importPolicy(json: string | unknown, author: string = "system"): Promise<Policy> {
-    const parsed = typeof json === "string" ? JSON.parse(json) : json;
+    const parsed = parseImportPayload(json);
     const policy = fromExport(parsed);
     const validation = validatePolicyRules(policy.rules);
     if (!validation.valid) {
-      throw new Error(`Invalid policy rules: ${validation.errors.join("; ")}`);
+      throw new PolicyImportValidationError(validation.errors);
     }
     await this.savePolicy(policy, author);
+    emitPolicyAudit({
+      action: "import",
+      policyId: policy.walletId,
+      author,
+      version: policy.version,
+      timestamp: Date.now(),
+    });
     return policy;
   }
 
@@ -286,7 +436,11 @@ export class FilePolicyStore implements PolicyStore {
     await this.persist();
   }
 
-  async savePolicyVersion(policy: Policy, author: string = "system"): Promise<PolicyVersion> {
+  async savePolicyVersion(
+    policy: Policy,
+    author: string = "system",
+    approved: boolean = true,
+  ): Promise<PolicyVersion> {
     const existing = this.versions.get(policy.walletId) ?? [];
     const nextVersion =
       existing.length > 0 ? existing[existing.length - 1].version + 1 : policy.version || 1;
@@ -296,6 +450,7 @@ export class FilePolicyStore implements PolicyStore {
       author,
       timestamp: Date.now(),
       policy: clonePolicy(policy),
+      approved,
     };
     existing.push(snapshot);
     this.versions.set(policy.walletId, existing);
@@ -316,8 +471,25 @@ export class FilePolicyStore implements PolicyStore {
     targetVersion: number,
     author: string = "system",
   ): Promise<Policy | null> {
+    if (!Number.isInteger(targetVersion) || targetVersion < 1) {
+      throw new PolicyRollbackError(
+        "INVALID_VERSION",
+        `Invalid rollback target version: ${targetVersion}`,
+      );
+    }
     const target = await this.getPolicyVersion(policyId, targetVersion);
-    if (!target) return null;
+    if (!target) {
+      throw new PolicyRollbackError(
+        "NOT_FOUND",
+        `Policy version ${targetVersion} not found for ${policyId}`,
+      );
+    }
+    if (!isVersionApproved(target)) {
+      throw new PolicyRollbackError(
+        "NOT_APPROVED",
+        `Policy version ${targetVersion} for ${policyId} has not been approved`,
+      );
+    }
     const restored = clonePolicy(target.policy);
     restored.walletId = policyId;
     const list = this.versions.get(policyId) ?? [];
@@ -325,23 +497,45 @@ export class FilePolicyStore implements PolicyStore {
     this.policies.set(policyId, restored);
     await this.savePolicyVersion(restored, author);
     await this.persist();
+    emitPolicyAudit({
+      action: "rollback",
+      policyId,
+      author,
+      version: restored.version,
+      targetVersion,
+      timestamp: Date.now(),
+    });
     return restored;
   }
 
   async exportPolicy(policyId: string): Promise<PolicyExport | null> {
     const policy = this.policies.get(policyId);
     if (!policy) return null;
-    return toExport(policy);
+    const exported = toExport(policy);
+    emitPolicyAudit({
+      action: "export",
+      policyId,
+      version: exported.version,
+      timestamp: Date.now(),
+    });
+    return exported;
   }
 
   async importPolicy(json: string | unknown, author: string = "system"): Promise<Policy> {
-    const parsed = typeof json === "string" ? JSON.parse(json) : json;
+    const parsed = parseImportPayload(json);
     const policy = fromExport(parsed);
     const validation = validatePolicyRules(policy.rules);
     if (!validation.valid) {
-      throw new Error(`Invalid policy rules: ${validation.errors.join("; ")}`);
+      throw new PolicyImportValidationError(validation.errors);
     }
     await this.savePolicy(policy, author);
+    emitPolicyAudit({
+      action: "import",
+      policyId: policy.walletId,
+      author,
+      version: policy.version,
+      timestamp: Date.now(),
+    });
     return policy;
   }
 
@@ -616,7 +810,11 @@ export class RedisPolicyStore implements PolicyStore {
     void publishPolicyUpdate(this.redis, policy.walletId, "save");
   }
 
-  async savePolicyVersion(policy: Policy, author: string = "system"): Promise<PolicyVersion> {
+  async savePolicyVersion(
+    policy: Policy,
+    author: string = "system",
+    approved: boolean = true,
+  ): Promise<PolicyVersion> {
     const existing = await this.listPolicyVersions(policy.walletId);
     const nextVersion =
       existing.length > 0 ? existing[existing.length - 1].version + 1 : policy.version || 1;
@@ -626,6 +824,7 @@ export class RedisPolicyStore implements PolicyStore {
       author,
       timestamp: Date.now(),
       policy: clonePolicy(policy),
+      approved,
     };
     existing.push(snapshot);
     await this.redis.set(this.versionsKey(policy.walletId), JSON.stringify(existing));
@@ -654,30 +853,69 @@ export class RedisPolicyStore implements PolicyStore {
     targetVersion: number,
     author: string = "system",
   ): Promise<Policy | null> {
+    if (!Number.isInteger(targetVersion) || targetVersion < 1) {
+      throw new PolicyRollbackError(
+        "INVALID_VERSION",
+        `Invalid rollback target version: ${targetVersion}`,
+      );
+    }
     const target = await this.getPolicyVersion(policyId, targetVersion);
-    if (!target) return null;
+    if (!target) {
+      throw new PolicyRollbackError(
+        "NOT_FOUND",
+        `Policy version ${targetVersion} not found for ${policyId}`,
+      );
+    }
+    if (!isVersionApproved(target)) {
+      throw new PolicyRollbackError(
+        "NOT_APPROVED",
+        `Policy version ${targetVersion} for ${policyId} has not been approved`,
+      );
+    }
     const restored = clonePolicy(target.policy);
     restored.walletId = policyId;
     const list = await this.listPolicyVersions(policyId);
     restored.version = list.length > 0 ? list[list.length - 1].version + 1 : targetVersion + 1;
     await this.savePolicy(restored, author);
+    emitPolicyAudit({
+      action: "rollback",
+      policyId,
+      author,
+      version: restored.version,
+      targetVersion,
+      timestamp: Date.now(),
+    });
     return restored;
   }
 
   async exportPolicy(policyId: string): Promise<PolicyExport | null> {
     const policy = await this.getPolicy(policyId);
     if (!policy) return null;
-    return toExport(policy);
+    const exported = toExport(policy);
+    emitPolicyAudit({
+      action: "export",
+      policyId,
+      version: exported.version,
+      timestamp: Date.now(),
+    });
+    return exported;
   }
 
   async importPolicy(json: string | unknown, author: string = "system"): Promise<Policy> {
-    const parsed = typeof json === "string" ? JSON.parse(json) : json;
+    const parsed = parseImportPayload(json);
     const policy = fromExport(parsed);
     const validation = validatePolicyRules(policy.rules);
     if (!validation.valid) {
-      throw new Error(`Invalid policy rules: ${validation.errors.join("; ")}`);
+      throw new PolicyImportValidationError(validation.errors);
     }
     await this.savePolicy(policy, author);
+    emitPolicyAudit({
+      action: "import",
+      policyId: policy.walletId,
+      author,
+      version: policy.version,
+      timestamp: Date.now(),
+    });
     return policy;
   }
 

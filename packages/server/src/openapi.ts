@@ -188,7 +188,11 @@ export const openApiSpec = {
       post: {
         summary: "Cosign Transaction",
         description:
-          "Validates transaction operations against active policy rules and appends co-signer signature if approved.",
+          "Validates transaction operations against active policy rules and appends co-signer signature if approved. " +
+          "Every policy evaluation returns a stable, machine-readable reason code (see the " +
+          "PolicyEvaluationReasonCode schema) so SDK consumers can branch on outcomes without parsing " +
+          "human-readable messages. Reason codes are additive: new codes may be introduced in future " +
+          "releases, so consumers should treat unknown codes as a generic denial.",
         requestBody: {
           required: true,
           content: {
@@ -221,6 +225,14 @@ export const openApiSpec = {
                   type: "object",
                   properties: {
                     signedXdr: { type: "string", example: "AAAAAG..." },
+                    reasonCode: {
+                      $ref: "#/components/schemas/PolicyEvaluationReasonCode",
+                    },
+                    reason: {
+                      type: "string",
+                      description: "Human-readable explanation of the policy decision.",
+                      example: "All policy rules passed",
+                    },
                   },
                   required: ["signedXdr"],
                 },
@@ -229,7 +241,29 @@ export const openApiSpec = {
           },
           "400": { description: "Invalid request validation error" },
           "401": { description: "Missing or invalid tenant API key" },
-          "403": { description: "Transaction denied by policy rules" },
+          "403": {
+            description:
+              "Transaction denied by policy rules. The response includes a stable reasonCode " +
+              "(see PolicyEvaluationReasonCode) and a human-readable reason.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    error: { type: "string", example: "Transaction denied by policy rules" },
+                    code: { type: "string", example: "POLICY_DENIED" },
+                    reasonCode: { $ref: "#/components/schemas/PolicyEvaluationReasonCode" },
+                    reason: {
+                      type: "string",
+                      description: "Human-readable explanation of the policy denial.",
+                      example: "Amount exceeds the per-transaction limit",
+                    },
+                  },
+                  required: ["error", "reasonCode", "reason"],
+                },
+              },
+            },
+          },
           "422": {
             description:
               "Soroban simulation failed or the simulated resource fee exceeds the configured policy. " +
@@ -245,6 +279,7 @@ export const openApiSpec = {
                       enum: ["SIMULATION_FAILED", "RESOURCE_FEE_EXCEEDED"],
                       example: "SIMULATION_FAILED",
                     },
+                    reasonCode: { $ref: "#/components/schemas/PolicyEvaluationReasonCode" },
                     reason: {
                       type: "string",
                       description: "Human-readable explanation of the simulation failure.",
@@ -265,7 +300,9 @@ export const openApiSpec = {
       post: {
         summary: "Batch Cosign Transactions",
         description:
-          "Validates and co-signs multiple transactions in a single request. Policies are evaluated atomically across all items; the response reports per-item results, including item-level policy failures.",
+          "Validates and co-signs multiple transactions in a single request. Policies are evaluated atomically across all items; the response reports per-item results, including item-level policy failures. " +
+          "Each item result carries a stable reasonCode (see PolicyEvaluationReasonCode) in addition " +
+          "to the legacy code field.",
         requestBody: {
           required: true,
           content: {
@@ -334,6 +371,9 @@ export const openApiSpec = {
                             description: "Machine-readable error code when not approved.",
                             example: "POLICY_DENIED",
                           },
+                          reasonCode: {
+                            $ref: "#/components/schemas/PolicyEvaluationReasonCode",
+                          },
                         },
                         required: ["index", "approved"],
                       },
@@ -348,6 +388,320 @@ export const openApiSpec = {
           "401": { description: "Missing or invalid tenant API key" },
           "403": { description: "Batch denied by policy or fraud rules" },
           "429": { $ref: "#/components/responses/QuotaExceeded" },
+        },
+      },
+    },
+    "/policies/export": {
+      get: {
+        summary: "Export Policy",
+        description:
+          "Exports the active policy (or a specific policy version) as a portable, versioned JSON " +
+          "document suitable for storage, review, or transfer to another Lumen deployment. " +
+          "The exported document embeds a schemaVersion and a content digest so that imports can " +
+          "be validated deterministically. " +
+          "Requires admin RBAC; non-admin callers receive 403. " +
+          "Failure semantics: an unknown policy or version returns 404; an unknown network/workload " +
+          "identifier returns 400; if the policy store cannot be read the endpoint returns 500.",
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          {
+            name: "version",
+            in: "query",
+            required: false,
+            schema: { type: "integer", minimum: 1 },
+            description:
+              "Policy version to export. When omitted, the currently active policy version is exported.",
+            example: 3,
+          },
+          {
+            name: "network",
+            in: "query",
+            required: false,
+            schema: { type: "string" },
+            description:
+              "Select the policy configured for this network. Defaults to the server's configured default network.",
+            example: "testnet",
+          },
+          {
+            name: "workload",
+            in: "query",
+            required: false,
+            schema: { type: "string" },
+            description:
+              "Select the policy dedicated to this workload. When omitted, the network's default policy is used.",
+            example: "payroll",
+          },
+        ],
+        responses: {
+          "200": {
+            description: "Exported policy document",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/PolicyExportDocument" },
+              },
+            },
+          },
+          "400": {
+            description:
+              "Invalid query parameter (non-integer or out-of-range version, unknown network or workload identifier)",
+          },
+          "401": { description: "Missing or invalid tenant API key" },
+          "403": { description: "Caller is not an admin" },
+          "404": { description: "Policy or requested policy version does not exist" },
+          "429": { $ref: "#/components/responses/QuotaExceeded" },
+          "500": { description: "Policy store could not be read" },
+        },
+      },
+    },
+    "/policies/import": {
+      post: {
+        summary: "Import Policy",
+        description:
+          "Imports a policy document previously produced by GET /policies/export. The document is " +
+          "validated against the policy schema before it is persisted: schemaVersion must be " +
+          "supported, all required fields must be present with the correct types, rule bounds must " +
+          "be within their allowed ranges, and the embedded content digest must match the document " +
+          "body. " +
+          "By default the import creates a new policy version in DRAFT state and does not change the " +
+          "active policy; set activate=true to promote the imported version to active immediately " +
+          "(subject to the same approval rules as any other activation). " +
+          "Requires admin RBAC; non-admin callers receive 403. " +
+          "Failure semantics: a document that fails schema validation returns 422 with a list of " +
+          "validation errors and no policy is written; a digest mismatch returns 422 with code " +
+          "DIGEST_MISMATCH; an unsupported schemaVersion returns 422 with code " +
+          "UNSUPPORTED_SCHEMA_VERSION; a version conflict (when versionConflictPolicy is REJECT and " +
+          "the version already exists) returns 409; an unknown network/workload identifier returns 400.",
+        security: [{ bearerAuth: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  document: { $ref: "#/components/schemas/PolicyExportDocument" },
+                  activate: {
+                    type: "boolean",
+                    default: false,
+                    description:
+                      "When true, the imported policy version is activated immediately after a " +
+                      "successful import. Defaults to false (imported as DRAFT).",
+                  },
+                  versionConflictPolicy: {
+                    type: "string",
+                    enum: ["REJECT", "OVERWRITE"],
+                    default: "REJECT",
+                    description:
+                      "Behaviour when the imported document's version already exists. REJECT " +
+                      "returns 409; OVERWRITE replaces the existing version. Defaults to REJECT.",
+                  },
+                  network: {
+                    type: "string",
+                    description:
+                      "Select the policy configured for this network. Defaults to the server's configured default network.",
+                    example: "testnet",
+                  },
+                  workload: {
+                    type: "string",
+                    description:
+                      "Select the policy dedicated to this workload. When omitted, the network's default policy is used.",
+                    example: "payroll",
+                  },
+                },
+                required: ["document"],
+              },
+            },
+          },
+        },
+        responses: {
+          "201": {
+            description: "Policy imported successfully",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/PolicyImportResult" },
+              },
+            },
+          },
+          "400": {
+            description:
+              "Invalid request body (missing document, unknown network or workload identifier)",
+          },
+          "401": { description: "Missing or invalid tenant API key" },
+          "403": { description: "Caller is not an admin" },
+          "409": {
+            description:
+              "Version conflict: the imported policy version already exists and " +
+              "versionConflictPolicy is REJECT.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    error: { type: "string", example: "Policy version already exists" },
+                    code: { type: "string", enum: ["VERSION_CONFLICT"] },
+                    reason: { type: "string" },
+                    existingVersion: { type: "integer", example: 3 },
+                  },
+                  required: ["error", "code", "reason"],
+                },
+              },
+            },
+          },
+          "422": {
+            description:
+              "Policy document failed schema validation. No policy is written. code is " +
+              "SCHEMA_VALIDATION_FAILED, UNSUPPORTED_SCHEMA_VERSION, or DIGEST_MISMATCH; " +
+              "errors lists each individual validation failure.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    error: { type: "string", example: "Policy document failed schema validation" },
+                    code: {
+                      type: "string",
+                      enum: [
+                        "SCHEMA_VALIDATION_FAILED",
+                        "UNSUPPORTED_SCHEMA_VERSION",
+                        "DIGEST_MISMATCH",
+                      ],
+                      example: "SCHEMA_VALIDATION_FAILED",
+                    },
+                    reason: { type: "string" },
+                    errors: {
+                      type: "array",
+                      items: {
+                        type: "object",
+                        properties: {
+                          path: {
+                            type: "string",
+                            description: "JSON pointer to the offending field.",
+                            example: "/rules/0/limit",
+                          },
+                          message: { type: "string", example: "must be greater than 0" },
+                        },
+                        required: ["path", "message"],
+                      },
+                    },
+                  },
+                  required: ["error", "code", "reason"],
+                },
+              },
+            },
+          },
+          "429": { $ref: "#/components/responses/QuotaExceeded" },
+          "500": { description: "Policy store could not be written" },
+        },
+      },
+    },
+    "/policies/rollback": {
+      post: {
+        summary: "Rollback Policy to a Previously Approved Version",
+        description:
+          "Rolls the active policy back to a previously approved policy version. Only versions " +
+          "whose status is APPROVED (or that were previously active) are eligible; DRAFT, " +
+          "REJECTED, and never-approved versions are rejected with 422. " +
+          "A rollback does not delete history: it creates a new policy version whose content is " +
+          "identical to the target version and marks it ACTIVE, recording the target version as " +
+          "its rollback source. The rollback is audited with the acting operator and reason. " +
+          "Requires admin RBAC; non-admin callers receive 403. " +
+          "Failure semantics: an unknown target version returns 404; a target version that was " +
+          "never approved returns 422 with code VERSION_NOT_APPROVED; rolling back to the version " +
+          "that is already active returns 409 with code ALREADY_ACTIVE; an unknown network/workload " +
+          "identifier returns 400; if the policy store cannot be written the endpoint returns 500.",
+        security: [{ bearerAuth: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            "application/json": {
+              schema: {
+                type: "object",
+                properties: {
+                  targetVersion: {
+                    type: "integer",
+                    minimum: 1,
+                    description:
+                      "Previously approved policy version to restore as the active policy.",
+                    example: 2,
+                  },
+                  reason: {
+                    type: "string",
+                    maxLength: 512,
+                    description: "Operator-supplied justification recorded in the audit trail.",
+                    example: "Reverting limit change after incident 1234",
+                  },
+                  network: {
+                    type: "string",
+                    description:
+                      "Select the policy configured for this network. Defaults to the server's configured default network.",
+                    example: "testnet",
+                  },
+                  workload: {
+                    type: "string",
+                    description:
+                      "Select the policy dedicated to this workload. When omitted, the network's default policy is used.",
+                    example: "payroll",
+                  },
+                },
+                required: ["targetVersion"],
+              },
+            },
+          },
+        },
+        responses: {
+          "200": {
+            description: "Policy rolled back; the newly created active version is returned",
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/PolicyRollbackResult" },
+              },
+            },
+          },
+          "400": {
+            description:
+              "Invalid request body (missing or non-positive targetVersion, unknown network or " +
+              "workload identifier)",
+          },
+          "401": { description: "Missing or invalid tenant API key" },
+          "403": { description: "Caller is not an admin" },
+          "404": { description: "Target policy version does not exist" },
+          "409": {
+            description:
+              "The target version is already the active policy version.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    error: { type: "string", example: "Target version is already active" },
+                    code: { type: "string", enum: ["ALREADY_ACTIVE"] },
+                    reason: { type: "string" },
+                  },
+                  required: ["error", "code", "reason"],
+                },
+              },
+            },
+          },
+          "422": {
+            description:
+              "The target version was never approved and therefore cannot be restored.",
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    error: { type: "string", example: "Target version was never approved" },
+                    code: { type: "string", enum: ["VERSION_NOT_APPROVED"] },
+                    reason: { type: "string" },
+                    targetVersion: { type: "integer", example: 2 },
+                  },
+                  required: ["error", "code", "reason"],
+                },
+              },
+            },
+          },
+          "429": { $ref: "#/components/responses/QuotaExceeded" },
+          "500": { description: "Policy store could not be written" },
         },
       },
     },
@@ -702,355 +1056,3 @@ export const openApiSpec = {
                     pattern: "^\\d+(\\.\\d+)?$",
                     description:
                       "Absolute tolerance, expressed as a decimal string in the native asset (XLM). " +
-                      "Differences whose absolute value is less than or equal to the tolerance are " +
-                      "reported as reconciled. Defaults to 0 (exact match required).",
-                    example: "0.0000001",
-                  },
-                },
-              },
-            },
-          },
-        },
-        responses: {
-          "200": {
-            description: "Reconciliation report",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/SponsorReconciliationReport" },
-              },
-            },
-          },
-          "400": {
-            description:
-              "Invalid request body (malformed tolerance, unknown network or workload identifier)",
-          },
-          "401": { description: "Missing or invalid tenant API key" },
-          "403": { description: "Caller is not an admin" },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-          "500": { description: "Internal sponsorship ledger could not be read" },
-          "502": {
-            description:
-              "Upstream Stellar network (Horizon) request failed; no partial report is returned",
-          },
-          "503": {
-            description:
-              "Sponsor account is not configured on this server, or no sponsor account is " +
-              "configured for the requested network/workload combination",
-          },
-        },
-      },
-    },
-    "/sponsor/top-up": {
-      post: {
-        summary: "Sponsor Account Top-Up",
-        description:
-          "Records and submits a top-up transfer into a sponsor account. The request is idempotent: " +
-          "supplying an idempotencyKey guarantees that retries of the same request return the " +
-          "original result instead of creating a second transfer. " +
-          "Duplicate transfer detection additionally rejects a top-up whose transaction hash or " +
-          "source/destination/amount combination matches an already-recorded top-up, even when a " +
-          "different idempotency key is supplied. " +
-          "Requires admin RBAC; non-admin callers receive 403. " +
-          "When multiple sponsor accounts are configured, the top-up targets the account selected " +
-          "by the network and workload parameters; if neither is supplied the default sponsor " +
-          "account for the server's default network is used. " +
-          "Failure semantics: a replayed idempotency key with an identical payload returns 200 with " +
-          "the original result and idempotentReplay=true; a replayed idempotency key with a " +
-          "different payload returns 409; a duplicate transfer detected by hash or " +
-          "source/destination/amount matching returns 409 with code DUPLICATE_TRANSFER and the " +
-          "existing transfer reference; an unknown network/workload returns 400; an unconfigured " +
-          "sponsor account returns 503; a Horizon failure returns 502.",
-        security: [{ bearerAuth: [] }],
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                properties: {
-                  idempotencyKey: {
-                    type: "string",
-                    minLength: 1,
-                    maxLength: 128,
-                    description:
-                      "Client-supplied idempotency key. Retries with the same key and an identical " +
-                      "payload return the original result; retries with the same key and a different " +
-                      "payload are rejected with 409.",
-                    example: "topup-2024-06-01-0001",
-                  },
-                  amount: {
-                    type: "string",
-                    pattern: "^\\d+(\\.\\d+)?$",
-                    description:
-                      "Top-up amount as a decimal string in the native asset (XLM). Must be greater than zero.",
-                    example: "100.0",
-                  },
-                  sourceAccount: {
-                    type: "string",
-                    description:
-                      "Stellar public key (G...) of the account funding the top-up.",
-                    example: "GAD7654...",
-                  },
-                  transactionHash: {
-                    type: "string",
-                    description:
-                      "Optional Stellar transaction hash of an already-submitted top-up transfer. " +
-                      "When supplied, duplicate detection rejects a hash that has already been recorded.",
-                    example: "7f3b...",
-                  },
-                  network: {
-                    type: "string",
-                    description:
-                      "Select the sponsor account configured for this network. Defaults to the " +
-                      "server's configured default network.",
-                    example: "testnet",
-                  },
-                  workload: {
-                    type: "string",
-                    description:
-                      "Select the sponsor account dedicated to this workload. When omitted, the " +
-                      "network's default sponsor account is used.",
-                    example: "payroll",
-                  },
-                },
-                required: ["idempotencyKey", "amount", "sourceAccount"],
-              },
-            },
-          },
-        },
-        responses: {
-          "200": {
-            description:
-              "Top-up recorded (or replayed from a previous identical request when idempotentReplay is true)",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/SponsorTopUpResult" },
-              },
-            },
-          },
-          "201": {
-            description: "Top-up recorded and submitted",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/SponsorTopUpResult" },
-              },
-            },
-          },
-          "400": {
-            description:
-              "Invalid request body (missing idempotencyKey, non-positive or malformed amount, " +
-              "malformed source account, or unknown network/workload identifier)",
-          },
-          "401": { description: "Missing or invalid tenant API key" },
-          "403": { description: "Caller is not an admin" },
-          "409": {
-            description:
-              "Idempotency conflict or duplicate transfer. code is IDEMPOTENCY_KEY_REUSED when the " +
-              "same idempotencyKey was previously used with a different payload, or " +
-              "DUPLICATE_TRANSFER when the transfer matches an already-recorded top-up.",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    error: { type: "string", example: "Duplicate transfer detected" },
-                    code: {
-                      type: "string",
-                      enum: ["IDEMPOTENCY_KEY_REUSED", "DUPLICATE_TRANSFER"],
-                      example: "DUPLICATE_TRANSFER",
-                    },
-                    reason: {
-                      type: "string",
-                      description: "Human-readable explanation of the conflict.",
-                    },
-                    existingTransferId: {
-                      type: "string",
-                      description:
-                        "Identifier of the previously recorded transfer that caused the conflict, " +
-                        "when available.",
-                      example: "topup-2024-06-01-0001",
-                    },
-                  },
-                  required: ["error", "code", "reason"],
-                },
-              },
-            },
-          },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-          "502": {
-            description:
-              "Upstream Stellar network (Horizon) request failed; the top-up is not recorded",
-          },
-          "503": {
-            description:
-              "Sponsor account is not configured on this server, or no sponsor account is " +
-              "configured for the requested network/workload combination",
-          },
-        },
-      },
-    },
-    "/sponsor/withdrawals": {
-      post: {
-        summary: "Request Sponsor Withdrawal",
-        description:
-          "Requests a withdrawal from a sponsor account. Withdrawals are subject to approval " +
-          "thresholds: withdrawals at or below the configured auto-approval threshold are approved " +
-          "immediately, while withdrawals above it require the configured number of distinct " +
-          "approver signatures before they can be executed. Every request, approval, rejection, " +
-          "and execution writes an immutable audit record. " +
-          "Requires admin RBAC; non-admin callers receive 403. " +
-          "When multiple sponsor accounts are configured, the withdrawal targets the account " +
-          "selected by the network and workload parameters; if neither is supplied the default " +
-          "sponsor account for the server's default network is used. " +
-          "Failure semantics: an amount that exceeds the sponsor account's available balance " +
-          "returns 422; an unknown network/workload returns 400; an unconfigured sponsor account " +
-          "returns 503; a Horizon failure returns 502.",
-        security: [{ bearerAuth: [] }],
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                properties: {
-                  idempotencyKey: {
-                    type: "string",
-                    minLength: 1,
-                    maxLength: 128,
-                    description:
-                      "Client-supplied idempotency key. Retries with the same key and an identical " +
-                      "payload return the original withdrawal request.",
-                    example: "withdraw-2024-06-01-0001",
-                  },
-                  amount: {
-                    type: "string",
-                    pattern: "^\\d+(\\.\\d+)?$",
-                    description:
-                      "Withdrawal amount as a decimal string in the native asset (XLM). Must be greater than zero.",
-                    example: "250.0",
-                  },
-                  destinationAccount: {
-                    type: "string",
-                    description:
-                      "Stellar public key (G...) of the account receiving the withdrawal.",
-                    example: "GCB2...",
-                  },
-                  reason: {
-                    type: "string",
-                    maxLength: 512,
-                    description: "Operator-supplied justification recorded in the audit trail.",
-                    example: "Quarterly treasury sweep",
-                  },
-                  network: {
-                    type: "string",
-                    description:
-                      "Select the sponsor account configured for this network. Defaults to the " +
-                      "server's configured default network.",
-                    example: "testnet",
-                  },
-                  workload: {
-                    type: "string",
-                    description:
-                      "Select the sponsor account dedicated to this workload. When omitted, the " +
-                      "network's default sponsor account is used.",
-                    example: "payroll",
-                  },
-                },
-                required: ["idempotencyKey", "amount", "destinationAccount"],
-              },
-            },
-          },
-        },
-        responses: {
-          "201": {
-            description:
-              "Withdrawal request created. status is APPROVED when the amount is at or below the " +
-              "auto-approval threshold, otherwise PENDING_APPROVAL.",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/SponsorWithdrawal" },
-              },
-            },
-          },
-          "200": {
-            description:
-              "Replayed withdrawal request (identical idempotency key and payload); the original " +
-              "withdrawal is returned with idempotentReplay=true.",
-            content: {
-              "application/json": {
-                schema: { $ref: "#/components/schemas/SponsorWithdrawal" },
-              },
-            },
-          },
-          "400": {
-            description:
-              "Invalid request body (missing idempotencyKey, non-positive or malformed amount, " +
-              "malformed destination account, or unknown network/workload identifier)",
-          },
-          "401": { description: "Missing or invalid tenant API key" },
-          "403": { description: "Caller is not an admin" },
-          "409": {
-            description:
-              "Idempotency conflict: the idempotencyKey was previously used with a different payload",
-            content: {
-              "application/json": {
-                schema: {
-                  type: "object",
-                  properties: {
-                    error: { type: "string", example: "Idempotency key reused with a different payload" },
-                    code: { type: "string", enum: ["IDEMPOTENCY_KEY_REUSED"] },
-                    reason: { type: "string" },
-                  },
-                  required: ["error", "code", "reason"],
-                },
-              },
-            },
-          },
-          "422": {
-            description:
-              "Withdrawal amount exceeds the sponsor account's available balance or violates " +
-              "configured withdrawal limits",
-          },
-          "429": { $ref: "#/components/responses/QuotaExceeded" },
-          "502": {
-            description:
-              "Upstream Stellar network (Horizon) request failed; the withdrawal is not recorded",
-          },
-          "503": {
-            description:
-              "Sponsor account is not configured on this server, or no sponsor account is " +
-              "configured for the requested network/workload combination",
-          },
-        },
-      },
-      get: {
-        summary: "List Sponsor Withdrawals",
-        description:
-          "Lists sponsor withdrawal requests with their current status and approval progress. " +
-          "Requires admin RBAC; non-admin callers receive 403. Results are ordered newest first " +
-          "and can be paginated with limit and offset.",
-        security: [{ bearerAuth: [] }],
-        parameters: [
-          {
-            name: "limit",
-            in: "query",
-            required: false,
-            schema: { type: "integer", minimum: 1, maximum: 200, default: 50 },
-            description: "Maximum number of withdrawal entries to return.",
-          },
-          {
-            name: "offset",
-            in: "query",
-            required: false,
-            schema: { type: "integer", minimum: 0, default: 0 },
-            description: "Number of withdrawal entries to skip for pagination.",
-          },
-          {
-            name: "status",
-            in: "query",
-            required: false,
-            schema: {
-              type: "string",
-              enum: ["PENDING_APPROVAL", "APPROVED", "REJECTED", "EXECUTED", "FAILED"],
-            },
-            description

@@ -382,7 +382,11 @@ export interface PolicyStore {
    */
   getPolicyVersion?(policyId: string, version: number): Promise<PolicyVersion | null>;
   /**
-   * Rolls a policy back to a previously stored version (#500).
+   * Rolls a policy back to a previously stored version (#500, #655).
+   *
+   * Only versions that were previously approved may be restored. Implementations
+   * must reject (throw) when the requested version does not exist or was never
+   * approved.
    *
    * @param policyId - Identifier of the policy.
    * @param version - Version number to restore.
@@ -390,18 +394,36 @@ export interface PolicyStore {
    */
   rollbackPolicy?(policyId: string, version: number): Promise<Policy | null>;
   /**
-   * Exports a policy in its serialisable form (#501).
+   * Exports a policy in its serialisable form (#501, #654).
    *
    * @param walletId - Wallet whose policy should be exported.
    */
   exportPolicy?(walletId: string): Promise<PolicyExport | null>;
   /**
-   * Imports a serialisable policy for a wallet (#501).
+   * Imports a serialisable policy for a wallet (#501, #654).
+   *
+   * Implementations must validate the payload against the policy schema and
+   * reject (throw) malformed payloads.
    *
    * @param walletId - Wallet the policy should be applied to.
    * @param data - The exported policy payload.
    */
   importPolicy?(walletId: string, data: PolicyExport): Promise<Policy>;
+  /**
+   * Marks a stored policy version as approved (#655).
+   *
+   * Only approved versions are eligible for rollback.
+   *
+   * @param policyId - Identifier of the policy.
+   * @param version - Version number to approve.
+   */
+  approvePolicyVersion?(policyId: string, version: number): Promise<PolicyVersion>;
+  /**
+   * Lists approved versions for a policy, newest first (#655).
+   *
+   * @param policyId - Identifier of the policy.
+   */
+  listApprovedPolicyVersions?(policyId: string): Promise<PolicyVersion[]>;
 }
 
 /**
@@ -432,6 +454,17 @@ export interface PolicyVersion {
   timestamp: Date;
   /** Rules captured in this version. */
   rules: PolicyRule[];
+  /**
+   * Whether this version has been approved (#655).
+   *
+   * Only approved versions may be restored via rollback. Defaults to `false`
+   * for versions created before approval tracking existed.
+   */
+  approved?: boolean;
+  /** Timestamp at which the version was approved, if approved (#655). */
+  approvedAt?: Date;
+  /** Author (user or service) that approved the version, if approved (#655). */
+  approvedBy?: string;
 }
 
 /**
@@ -484,6 +517,27 @@ export interface PolicyExport {
   rules: PolicyRule[];
   /** ISO-8601 creation timestamp. */
   createdAt: string;
+  /**
+   * Schema version of the export payload (#654).
+   *
+   * Omitted payloads are treated as schema version 1 for backwards
+   * compatibility.
+   */
+  schemaVersion?: number;
+}
+
+/**
+ * Result of validating an import payload against the policy schema (#654).
+ */
+export interface PolicyImportValidationResult {
+  /** Whether the payload is valid and may be imported. */
+  valid: boolean;
+  /** Stable reason code describing the first validation failure, if any. */
+  reasonCode?: PolicyReasonCode;
+  /** Human-readable description of the first validation failure, if any. */
+  reason?: string;
+  /** All validation issues found, keyed by JSON path. */
+  issues?: Array<{ path: string; message: string }>;
 }
 
 /**
@@ -496,6 +550,12 @@ export interface DryRunRuleResult {
   passed: boolean;
   /** Optional human-readable explanation for the outcome. */
   reason?: string;
+  /**
+   * Stable machine-readable reason code for the outcome (#653).
+   *
+   * Omitted when the rule passed; present when the rule failed.
+   */
+  reasonCode?: PolicyReasonCode;
 }
 
 /**
@@ -515,6 +575,127 @@ export interface DryRunEvaluationResult {
   approved: boolean;
   /** Overall reason for the decision, if any. */
   reason?: string;
+  /**
+   * Stable machine-readable reason code for the decision (#653).
+   *
+   * Omitted when `approved` is `true`; present when the transaction would be
+   * rejected. SDK consumers should branch on this value rather than on the
+   * human-readable `reason` string.
+   */
+  reasonCode?: PolicyReasonCode;
   /** Per-rule evaluation results, including matched rules. */
   results: DryRunRuleResult[];
 }
+
+/**
+ * Stable, machine-readable reason codes returned by policy evaluation (#653).
+ *
+ * These values are part of the public SDK contract: they are stable across
+ * releases and safe for consumers to branch on. Human-readable `reason`
+ * strings are informational only and may change.
+ *
+ * @example
+ * ```ts
+ * if (result.reasonCode === POLICY_REASON_CODES.SPEND_LIMIT_EXCEEDED) {
+ *   // surface a spend-limit specific message
+ * }
+ * ```
+ */
+export const POLICY_REASON_CODES = {
+  /** Per-transaction spend limit exceeded. */
+  SPEND_LIMIT_EXCEEDED: "SPEND_LIMIT_EXCEEDED",
+  /** Daily spend limit exceeded. */
+  DAILY_SPEND_LIMIT_EXCEEDED: "DAILY_SPEND_LIMIT_EXCEEDED",
+  /** Velocity (transaction count in window) limit exceeded. */
+  VELOCITY_LIMIT_EXCEEDED: "VELOCITY_LIMIT_EXCEEDED",
+  /** Destination is not in the allowlist. */
+  DESTINATION_NOT_ALLOWED: "DESTINATION_NOT_ALLOWED",
+  /** Destination is in the blocklist. */
+  DESTINATION_BLOCKED: "DESTINATION_BLOCKED",
+  /** Asset is not in the asset allowlist. */
+  ASSET_NOT_ALLOWED: "ASSET_NOT_ALLOWED",
+  /** Session key is not authorized for the transaction. */
+  SESSION_KEY_NOT_AUTHORIZED: "SESSION_KEY_NOT_AUTHORIZED",
+  /** Session key has expired. */
+  SESSION_KEY_EXPIRED: "SESSION_KEY_EXPIRED",
+  /** Session key spend cap exceeded. */
+  SESSION_KEY_SPEND_EXCEEDED: "SESSION_KEY_SPEND_EXCEEDED",
+  /** Transaction time bounds violate the policy. */
+  TIMEBOUNDS_EXCEEDED: "TIMEBOUNDS_EXCEEDED",
+  /** Transaction is missing required time bounds. */
+  TIMEBOUNDS_REQUIRED: "TIMEBOUNDS_REQUIRED",
+  /** Transaction has more operations than allowed. */
+  MAX_OPERATIONS_EXCEEDED: "MAX_OPERATIONS_EXCEEDED",
+  /** Transaction fee exceeds the configured limit. */
+  FEE_LIMIT_EXCEEDED: "FEE_LIMIT_EXCEEDED",
+  /** Invoked contract is not in the contract allowlist. */
+  CONTRACT_NOT_ALLOWED: "CONTRACT_NOT_ALLOWED",
+  /** Invoked contract method is not in the contract allowlist. */
+  CONTRACT_METHOD_NOT_ALLOWED: "CONTRACT_METHOD_NOT_ALLOWED",
+  /** Invoked contract is not present in the verified registry. */
+  CONTRACT_NOT_VERIFIED: "CONTRACT_NOT_VERIFIED",
+  /** Invoked contract source hash does not match the expected hash. */
+  CONTRACT_CODE_HASH_MISMATCH: "CONTRACT_CODE_HASH_MISMATCH",
+  /** USD spend limit exceeded. */
+  USD_SPEND_LIMIT_EXCEEDED: "USD_SPEND_LIMIT_EXCEEDED",
+  /** Oracle price is stale or unavailable. */
+  ORACLE_PRICE_UNAVAILABLE: "ORACLE_PRICE_UNAVAILABLE",
+  /** Soroban simulation failed. */
+  SIMULATION_FAILED: "SIMULATION_FAILED",
+  /** Soroban simulation resource usage exceeded the configured limit. */
+  SIMULATION_LIMIT_EXCEEDED: "SIMULATION_LIMIT_EXCEEDED",
+  /** No policy is configured for the wallet. */
+  NO_POLICY: "NO_POLICY",
+  /** A rule is malformed or has invalid configuration. */
+  MALFORMED_RULE: "MALFORMED_RULE",
+  /** The policy itself is malformed or has invalid configuration. */
+  MALFORMED_POLICY: "MALFORMED_POLICY",
+  /** Evaluation options are malformed or invalid. */
+  MALFORMED_OPTIONS: "MALFORMED_OPTIONS",
+  /** A rule has an unknown or unsupported `type`. */
+  UNKNOWN_RULE_TYPE: "UNKNOWN_RULE_TYPE",
+  /** Evaluation failed due to an unexpected error. */
+  EVALUATION_ERROR: "EVALUATION_ERROR",
+} as const;
+
+/**
+ * Union of all stable policy evaluation reason codes (#653).
+ */
+export type PolicyReasonCode =
+  (typeof POLICY_REASON_CODES)[keyof typeof POLICY_REASON_CODES];
+
+/**
+ * Human-readable descriptions for each {@link PolicyReasonCode} (#653).
+ *
+ * Intended for logging and UI display; consumers should branch on the code
+ * itself rather than on these strings.
+ */
+export const POLICY_REASON_CODE_DESCRIPTIONS: Record<PolicyReasonCode, string> = {
+  SPEND_LIMIT_EXCEEDED: "Transaction amount exceeds the per-transaction spend limit.",
+  DAILY_SPEND_LIMIT_EXCEEDED: "Transaction amount exceeds the rolling daily spend limit.",
+  VELOCITY_LIMIT_EXCEEDED: "Transaction count exceeds the velocity limit for the window.",
+  DESTINATION_NOT_ALLOWED: "Destination is not permitted by the allowlist.",
+  DESTINATION_BLOCKED: "Destination is blocked by the blocklist.",
+  ASSET_NOT_ALLOWED: "Asset is not permitted by the asset allowlist.",
+  SESSION_KEY_NOT_AUTHORIZED: "Session key is not authorized for this transaction.",
+  SESSION_KEY_EXPIRED: "Session key has expired.",
+  SESSION_KEY_SPEND_EXCEEDED: "Session key spend cap has been exceeded.",
+  TIMEBOUNDS_EXCEEDED: "Transaction time bounds violate the policy.",
+  TIMEBOUNDS_REQUIRED: "Transaction is missing required time bounds.",
+  MAX_OPERATIONS_EXCEEDED: "Transaction contains more operations than allowed.",
+  FEE_LIMIT_EXCEEDED: "Transaction fee exceeds the configured limit.",
+  CONTRACT_NOT_ALLOWED: "Invoked contract is not permitted by the contract allowlist.",
+  CONTRACT_METHOD_NOT_ALLOWED: "Invoked contract method is not permitted by the allowlist.",
+  CONTRACT_NOT_VERIFIED: "Invoked contract is not present in the verified contract registry.",
+  CONTRACT_CODE_HASH_MISMATCH: "Invoked contract source hash does not match the expected hash.",
+  USD_SPEND_LIMIT_EXCEEDED: "Transaction USD value exceeds the configured USD spend limit.",
+  ORACLE_PRICE_UNAVAILABLE: "Oracle price is stale or unavailable.",
+  SIMULATION_FAILED: "Soroban simulation failed.",
+  SIMULATION_LIMIT_EXCEEDED: "Soroban simulation resource usage exceeds the configured limit.",
+  NO_POLICY: "No policy is configured for the wallet.",
+  MALFORMED_RULE: "A policy rule is malformed or has invalid configuration.",
+  MALFORMED_POLICY: "The policy is malformed or has invalid configuration.",
+  MALFORMED_OPTIONS: "Evaluation options are malformed or invalid.",
+  UNKNOWN_RULE_TYPE: "A policy rule has an unknown or unsupported type.",
+  EVALUATION_ERROR: "Policy evaluation failed due to an unexpected error.",
+};
