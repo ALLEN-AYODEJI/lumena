@@ -20,4 +20,42 @@ describe("schema snapshots", () => {
       "./__snapshots__/policy.schema.json",
     );
   });
+
+  it("exposes optional activation/expiry window fields in the policy schema", () => {
+    const schema = z.toJSONSchema(PolicyRequestSchema) as {
+      properties?: Record<string, unknown>;
+    };
+    const properties = schema.properties ?? {};
+
+    expect(properties).toHaveProperty("activationWindow");
+    expect(properties).toHaveProperty("expiryWindow");
+  });
+
+  it("exposes optional inheritance and override precedence fields in the policy schema", () => {
+    const schema = z.toJSONSchema(PolicyRequestSchema) as {
+      properties?: Record<string, unknown>;
+    };
+    const properties = schema.properties ?? {};
+
+    expect(properties).toHaveProperty("inherits");
+    expect(properties).toHaveProperty("overrides");
+  });
+
+  it("exposes optional asset issuer allowlist fields in the policy schema", () => {
+    const schema = z.toJSONSchema(PolicyRequestSchema) as {
+      properties?: Record<string, unknown>;
+    };
+    const properties = schema.properties ?? {};
+
+    expect(properties).toHaveProperty("assetIssuerAllowlist");
+  });
+
+  it("exposes optional destination memo requirement fields in the policy schema", () => {
+    const schema = z.toJSONSchema(PolicyRequestSchema) as {
+      properties?: Record<string, unknown>;
+    };
+    const properties = schema.properties ?? {};
+
+    expect(properties).toHaveProperty("destinationMemo");
+  });
 });

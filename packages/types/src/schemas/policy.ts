@@ -1,24 +1,74 @@
 import { z } from "zod";
 
+/**
+ * Stellar public key (G... account or M... muxed account) used for issuer allowlists.
+ */
+export const StellarPublicKeySchema = z
+  .string()
+  .regex(/^[GM][A-Z2-7]{55}$/, "Expected a Stellar public key");
+
+/**
+ * Destination memo requirement for payment rules.
+ *
+ * - `required` forces a memo to be present on matching payments.
+ * - `type` optionally restricts the memo type (e.g. `text`, `id`, `hash`).
+ * - `pattern` optionally restricts the memo value to a regular expression.
+ * - `maxLength` optionally caps the memo length (1..64, the Stellar memo limit).
+ */
+export const MemoRequirementSchema = z.object({
+  required: z.boolean(),
+  type: z.enum(["text", "id", "hash", "return"]).optional(),
+  pattern: z.string().min(1).optional(),
+  maxLength: z.number().int().min(1).max(64).optional(),
+});
+
+export type MemoRequirement = z.infer<typeof MemoRequirementSchema>;
+
 export const SpendLimitSchema = z.object({
   type: z.literal("spend_limit"),
   asset: z.string(),
   maxPerTx: z.string(),
   maxDaily: z.string(),
+  allowedIssuers: z.array(StellarPublicKeySchema).optional(),
+  deniedIssuers: z.array(StellarPublicKeySchema).optional(),
+});
+
+export const PaymentRuleSchema = z.object({
+  type: z.literal("payment"),
+  asset: z.string().optional(),
+  allowedIssuers: z.array(StellarPublicKeySchema).optional(),
+  deniedIssuers: z.array(StellarPublicKeySchema).optional(),
+  memoRequirement: MemoRequirementSchema.optional(),
 });
 
 export const PolicyRuleSchema = z.discriminatedUnion("type", [
   SpendLimitSchema,
+  PaymentRuleSchema,
   z.object({ type: z.literal("velocity"), maxTransactions: z.number(), windowMinutes: z.number() }),
   z.object({ type: z.literal("timebounds"), notBefore: z.string().optional(), notAfter: z.string().optional() }),
 ]);
 
-export const PolicySchema = z.object({
-  id: z.string(),
-  walletId: z.string(),
-  rules: z.array(PolicyRuleSchema),
-  version: z.number().int().positive(),
-});
+export const PolicySchema = z
+  .object({
+    id: z.string(),
+    walletId: z.string(),
+    rules: z.array(PolicyRuleSchema),
+    version: z.number().int().positive(),
+    activationAt: z.string().datetime().optional(),
+    expiresAt: z.string().datetime().optional(),
+    parentId: z.string().min(1).optional(),
+    overrides: z.record(z.string(), z.unknown()).optional(),
+  })
+  .refine(
+    (policy) =>
+      !policy.activationAt ||
+      !policy.expiresAt ||
+      new Date(policy.expiresAt).getTime() > new Date(policy.activationAt).getTime(),
+    {
+      message: "expiresAt must be after activationAt",
+      path: ["expiresAt"],
+    },
+  );
 
 export type PolicyFromSchema = z.infer<typeof PolicySchema>;
 

@@ -26,7 +26,51 @@ export interface Policy {
    * is incremented on every update. Used to detect lost updates via If-Match.
    */
   version: number;
+  /**
+   * ISO-8601 timestamp at which the policy becomes active (#645).
+   *
+   * Omitted means the policy is active immediately. Evaluations performed
+   * before this instant are rejected with `POLICY_NOT_ACTIVE`.
+   */
+  activationAt?: string;
+  /**
+   * ISO-8601 timestamp at which the policy expires (#645).
+   *
+   * Omitted means the policy never expires. Evaluations performed at or after
+   * this instant are rejected with `POLICY_EXPIRED`. When both `activationAt`
+   * and `expiresAt` are set, `expiresAt` must be strictly after `activationAt`.
+   */
+  expiresAt?: string;
+  /**
+   * Identifier of the parent policy this policy inherits rules from (#646).
+   *
+   * Omitted means the policy has no parent. Rules are resolved by merging the
+   * parent's rules with this policy's rules; this policy's rules take
+   * precedence. Unknown or cyclic parent references fail evaluation with
+   * `POLICY_INHERITANCE_ERROR`.
+   */
+  parentId?: string;
+  /**
+   * Explicit per-rule overrides applied on top of inherited rules (#646).
+   *
+   * Keys are rule discriminators (e.g. `"spend_limit"`); values replace the
+   * inherited rule of that type. Omitted means no overrides. Overrides always
+   * take precedence over both inherited and local rules.
+   */
+  overrides?: PolicyOverrides;
 }
+
+/**
+ * Map of explicit rule overrides keyed by rule discriminator (#646).
+ *
+ * @example
+ * ```ts
+ * const overrides: PolicyOverrides = {
+ *   spend_limit: { type: "spend_limit", asset: "XLM", maxPerTx: "50", maxDaily: "200" },
+ * };
+ * ```
+ */
+export type PolicyOverrides = Partial<Record<PolicyRule["type"], PolicyRule>>;
 
 /**
  * Discriminated union of all supported policy rules.
@@ -68,6 +112,43 @@ export interface SpendLimit {
   maxPerTx: string;
   /** Maximum amount allowed per rolling day (decimal string). */
   maxDaily: string;
+  /**
+   * Destination memo requirement for payments covered by this rule (#652).
+   *
+   * Omitted means no memo requirement is enforced. When `required` is `true`,
+   * payments without a matching destination memo are rejected with
+   * `MEMO_REQUIRED`; a memo that violates `type`, `pattern`, or `maxLength`
+   * is rejected with `MEMO_INVALID`.
+   */
+  memoRequirement?: MemoRequirement;
+}
+
+/**
+ * Destination memo requirement for payment policies (#652).
+ *
+ * @example
+ * ```ts
+ * const memo: MemoRequirement = { required: true, type: "text", maxLength: 28 };
+ * ```
+ */
+export interface MemoRequirement {
+  /** Whether a destination memo is mandatory. */
+  required: boolean;
+  /**
+   * Expected memo type (e.g. `"text"`, `"id"`, `"hash"`, `"return"`).
+   * Omitted means any memo type is accepted.
+   */
+  type?: string;
+  /**
+   * Regular expression the memo value must match.
+   * Omitted means no pattern check is applied.
+   */
+  pattern?: string;
+  /**
+   * Maximum allowed memo length, in characters.
+   * Omitted means no length limit is applied.
+   */
+  maxLength?: number;
 }
 
 /**
@@ -130,6 +211,21 @@ export interface AssetAllowlistRule {
   type: "asset_allowlist";
   /** Allowed asset codes or identifiers. */
   assets: string[];
+  /**
+   * Allowed asset issuers (#647).
+   *
+   * Omitted means issuer restrictions are not applied. When present, an asset
+   * whose issuer is not listed is rejected with `ASSET_ISSUER_NOT_ALLOWED`.
+   */
+  allowedIssuers?: string[];
+  /**
+   * Denied asset issuers (#647).
+   *
+   * Omitted means no issuers are denied. When present, an asset whose issuer
+   * is listed is rejected with `ASSET_ISSUER_DENIED`. Deny rules take
+   * precedence over `allowedIssuers`.
+   */
+  deniedIssuers?: string[];
 }
 
 /**
@@ -614,6 +710,20 @@ export const POLICY_REASON_CODES = {
   DESTINATION_BLOCKED: "DESTINATION_BLOCKED",
   /** Asset is not in the asset allowlist. */
   ASSET_NOT_ALLOWED: "ASSET_NOT_ALLOWED",
+  /** Asset issuer is not in the issuer allowlist (#647). */
+  ASSET_ISSUER_NOT_ALLOWED: "ASSET_ISSUER_NOT_ALLOWED",
+  /** Asset issuer is in the issuer denylist (#647). */
+  ASSET_ISSUER_DENIED: "ASSET_ISSUER_DENIED",
+  /** Policy is not yet active (#645). */
+  POLICY_NOT_ACTIVE: "POLICY_NOT_ACTIVE",
+  /** Policy has expired (#645). */
+  POLICY_EXPIRED: "POLICY_EXPIRED",
+  /** Policy inheritance could not be resolved (#646). */
+  POLICY_INHERITANCE_ERROR: "POLICY_INHERITANCE_ERROR",
+  /** A required destination memo is missing (#652). */
+  MEMO_REQUIRED: "MEMO_REQUIRED",
+  /** Destination memo does not satisfy the configured requirement (#652). */
+  MEMO_INVALID: "MEMO_INVALID",
   /** Session key is not authorized for the transaction. */
   SESSION_KEY_NOT_AUTHORIZED: "SESSION_KEY_NOT_AUTHORIZED",
   /** Session key has expired. */
@@ -677,6 +787,13 @@ export const POLICY_REASON_CODE_DESCRIPTIONS: Record<PolicyReasonCode, string> =
   DESTINATION_NOT_ALLOWED: "Destination is not permitted by the allowlist.",
   DESTINATION_BLOCKED: "Destination is blocked by the blocklist.",
   ASSET_NOT_ALLOWED: "Asset is not permitted by the asset allowlist.",
+  ASSET_ISSUER_NOT_ALLOWED: "Asset issuer is not permitted by the issuer allowlist.",
+  ASSET_ISSUER_DENIED: "Asset issuer is blocked by the issuer denylist.",
+  POLICY_NOT_ACTIVE: "Policy is not yet active.",
+  POLICY_EXPIRED: "Policy has expired.",
+  POLICY_INHERITANCE_ERROR: "Policy inheritance could not be resolved.",
+  MEMO_REQUIRED: "A required destination memo is missing.",
+  MEMO_INVALID: "Destination memo does not satisfy the configured requirement.",
   SESSION_KEY_NOT_AUTHORIZED: "Session key is not authorized for this transaction.",
   SESSION_KEY_EXPIRED: "Session key has expired.",
   SESSION_KEY_SPEND_EXCEEDED: "Session key spend cap has been exceeded.",

@@ -92,6 +92,190 @@ describe("validation schemas", () => {
     });
     expect(result.success).toBe(true);
   });
+
+  it("validates policy activation and expiry windows", () => {
+    const result = PolicyRequestSchema.safeParse({
+      walletId: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      rules: [],
+      activationAt: "2025-01-01T00:00:00.000Z",
+      expiresAt: "2025-12-31T23:59:59.000Z",
+    });
+    expect(result.success).toBe(true);
+  });
+
+  it("rejects invalid activation timestamps", () => {
+    const result = PolicyRequestSchema.safeParse({
+      walletId: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      rules: [],
+      activationAt: "not-a-timestamp",
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects invalid expiry timestamps", () => {
+    const result = PolicyRequestSchema.safeParse({
+      walletId: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      rules: [],
+      expiresAt: "not-a-timestamp",
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects expiry timestamps that precede activation timestamps", () => {
+    const result = PolicyRequestSchema.safeParse({
+      walletId: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      rules: [],
+      activationAt: "2025-06-01T00:00:00.000Z",
+      expiresAt: "2025-01-01T00:00:00.000Z",
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("accepts equal activation and expiry timestamps at the boundary", () => {
+    const result = PolicyRequestSchema.safeParse({
+      walletId: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      rules: [],
+      activationAt: "2025-06-01T00:00:00.000Z",
+      expiresAt: "2025-06-01T00:00:00.000Z",
+    });
+    expect(result.success).toBe(true);
+  });
+
+  it("validates policy inheritance with parentId and overrides", () => {
+    const result = PolicyRequestSchema.safeParse({
+      walletId: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      parentId: "policy-parent-1",
+      overrides: { spend_limit: { maxPerTx: "50" } },
+      rules: [],
+    });
+    expect(result.success).toBe(true);
+  });
+
+  it("rejects an empty parentId", () => {
+    const result = PolicyRequestSchema.safeParse({
+      walletId: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      parentId: "",
+      rules: [],
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects non-object overrides", () => {
+    const result = PolicyRequestSchema.safeParse({
+      walletId: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      overrides: "invalid",
+      rules: [],
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("validates asset issuer allowlist and denylist addresses", () => {
+    const result = PolicyRequestSchema.safeParse({
+      walletId: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      rules: [
+        {
+          type: "asset_allowlist",
+          assets: ["native"],
+          issuerAllowlist: ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"],
+          issuerDenylist: ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"],
+        },
+      ],
+    });
+    expect(result.success).toBe(true);
+  });
+
+  it("rejects invalid issuer allowlist addresses", () => {
+    const result = PolicyRequestSchema.safeParse({
+      walletId: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      rules: [
+        {
+          type: "asset_allowlist",
+          assets: ["native"],
+          issuerAllowlist: ["not-a-valid-stellar-address"],
+        },
+      ],
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects invalid issuer denylist addresses", () => {
+    const result = PolicyRequestSchema.safeParse({
+      walletId: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      rules: [
+        {
+          type: "asset_allowlist",
+          assets: ["native"],
+          issuerDenylist: ["not-a-valid-stellar-address"],
+        },
+      ],
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("validates destination memo requirements on payment policies", () => {
+    const result = PolicyRequestSchema.safeParse({
+      walletId: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      rules: [
+        {
+          type: "payment",
+          memoRequirement: { required: true, maxLength: 28 },
+        },
+      ],
+    });
+    expect(result.success).toBe(true);
+  });
+
+  it("accepts memo requirement at the maximum length boundary", () => {
+    const result = PolicyRequestSchema.safeParse({
+      walletId: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      rules: [
+        {
+          type: "payment",
+          memoRequirement: { required: true, maxLength: 28 },
+        },
+      ],
+    });
+    expect(result.success).toBe(true);
+  });
+
+  it("rejects memo requirement exceeding the maximum length", () => {
+    const result = PolicyRequestSchema.safeParse({
+      walletId: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      rules: [
+        {
+          type: "payment",
+          memoRequirement: { required: true, maxLength: 29 },
+        },
+      ],
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects memo requirement with a non-positive maxLength", () => {
+    const result = PolicyRequestSchema.safeParse({
+      walletId: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      rules: [
+        {
+          type: "payment",
+          memoRequirement: { required: true, maxLength: 0 },
+        },
+      ],
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects memo requirement with a non-boolean required flag", () => {
+    const result = PolicyRequestSchema.safeParse({
+      walletId: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+      rules: [
+        {
+          type: "payment",
+          memoRequirement: { required: "yes", maxLength: 28 },
+        },
+      ],
+    });
+    expect(result.success).toBe(false);
+  });
 });
 
 describe("WalletPatchSchema", () => {

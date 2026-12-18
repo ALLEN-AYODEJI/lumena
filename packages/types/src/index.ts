@@ -142,13 +142,17 @@ export type { PaymentIntent } from "./intent.js";
 export type { SwapIntent } from "./intent.js";
 
 /**
- * A policy composed of one or more rules applied to intents.
+ * A policy composed of one or more rules applied to intents. Policies may
+ * declare activation/expiry windows, inherit from a parent policy, and apply
+ * explicit overrides.
  *
  * @example
  * ```ts
  * const policy: Policy = {
  *   id: "default",
  *   rules: [spendLimit, allowlist],
+ *   activeFrom: Date.now(),
+ *   expiresAt: Date.now() + 86_400_000,
  * };
  * ```
  */
@@ -210,14 +214,43 @@ export type { AllowlistRule } from "./policy.js";
 export type { BlocklistRule } from "./policy.js";
 
 /**
- * Rule restricting which assets may be used.
+ * Rule restricting which assets may be used, optionally narrowed by issuer.
  *
  * @example
  * ```ts
- * const rule: AssetAllowlistRule = { assets: ["XLM", "USDC"] };
+ * const rule: AssetAllowlistRule = {
+ *   assets: ["XLM", "USDC"],
+ *   issuers: ["G..."],
+ * };
  * ```
  */
 export type { AssetAllowlistRule } from "./policy.js";
+
+/**
+ * Requirement describing the destination memo that a payment intent must carry.
+ *
+ * @example
+ * ```ts
+ * const requirement: PolicyMemoRequirement = {
+ *   required: true,
+ *   maxLength: 28,
+ * };
+ * ```
+ */
+export type { PolicyMemoRequirement } from "./policy.js";
+
+/**
+ * Explicit per-policy overrides applied on top of inherited parent policies.
+ *
+ * @example
+ * ```ts
+ * const overrides: PolicyOverrides = {
+ *   rules: [spendLimit],
+ *   disabledRules: ["velocity"],
+ * };
+ * ```
+ */
+export type { PolicyOverrides } from "./policy.js";
 
 /**
  * Rule governing session key usage.
