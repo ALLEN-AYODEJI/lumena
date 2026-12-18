@@ -648,3 +648,367 @@ describe("PolicyEngine evaluateWithAudit explain trace", () => {
     expect(result.trace.some((entry) => entry.truncated === true)).toBe(true);
   });
 });
+
+describe("PolicyEngine activation and expiry windows (#645)", () => {
+  const walletId = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+  const transaction = { operations: [] } as unknown as Transaction;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const activePolicy = (activeFrom: number, expiresAt: number) =>
+    ({
+      walletId,
+      rules: [],
+      activeFrom,
+      expiresAt,
+    }) as never;
+
+  it("defaults to always-active when no window is configured", async () => {
+    const engine = new PolicyEngine();
+    await engine.addPolicy({ walletId, rules: [] } as never);
+
+    const result = await engine.evaluate({ walletAddress: walletId, transaction });
+    expect(result.approved).toBe(true);
+  });
+
+  it("rejects evaluation before the activation boundary", async () => {
+    const now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+
+    const engine = new PolicyEngine();
+    await engine.addPolicy(activePolicy(now + 1_000, now + 10_000));
+
+    const result = await engine.evaluate({ walletAddress: walletId, transaction });
+    expect(result.approved).toBe(false);
+    expect(result.approved === false && result.reason).toContain("POLICY_NOT_YET_ACTIVE");
+  });
+
+  it("approves evaluation exactly at the activation boundary", async () => {
+    const now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+
+    const engine = new PolicyEngine();
+    await engine.addPolicy(activePolicy(now, now + 10_000));
+
+    const result = await engine.evaluate({ walletAddress: walletId, transaction });
+    expect(result.approved).toBe(true);
+  });
+
+  it("approves evaluation exactly at the expiry boundary", async () => {
+    const now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+
+    const engine = new PolicyEngine();
+    await engine.addPolicy(activePolicy(now - 10_000, now));
+
+    const result = await engine.evaluate({ walletAddress: walletId, transaction });
+    expect(result.approved).toBe(true);
+  });
+
+  it("rejects evaluation after the expiry boundary", async () => {
+    const now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+
+    const engine = new PolicyEngine();
+    await engine.addPolicy(activePolicy(now - 10_000, now - 1));
+
+    const result = await engine.evaluate({ walletAddress: walletId, transaction });
+    expect(result.approved).toBe(false);
+    expect(result.approved === false && result.reason).toContain("POLICY_EXPIRED");
+  });
+
+  it("rejects invalid window ranges where expiry precedes activation", async () => {
+    const now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+
+    const engine = new PolicyEngine();
+    await expect(engine.addPolicy(activePolicy(now + 10_000, now))).rejects.toThrow(
+      /POLICY_INVALID_WINDOW/,
+    );
+  });
+
+  it("rejects non-finite window values", async () => {
+    const engine = new PolicyEngine();
+    await expect(
+      engine.addPolicy(activePolicy(Number.NaN, Number.POSITIVE_INFINITY)),
+    ).rejects.toThrow(/POLICY_INVALID_WINDOW/);
+  });
+});
+
+describe("PolicyEngine inheritance and override precedence (#646)", () => {
+  const walletId = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+  const parentWalletId = "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBS3R";
+
+  it("uses the child policy when no parent is configured", async () => {
+    const engine = new PolicyEngine();
+    await engine.addPolicy(createBlocklistPolicy(walletId, ["GBLOCKED"]));
+
+    const blockedTx = {
+      operations: [{ type: "payment", destination: "GBLOCKED", amount: "10" }],
+    } as unknown as Transaction;
+    const result = await engine.evaluate({ walletAddress: walletId, transaction: blockedTx });
+    expect(result.approved).toBe(false);
+    expect(result.approved === false && result.reason).toContain("GBLOCKED is on the blocklist");
+  });
+
+  it("inherits parent rules when the child does not override them", async () => {
+    const engine = new PolicyEngine();
+    await engine.addPolicy(createBlocklistPolicy(parentWalletId, ["GBLOCKED"]));
+    await engine.addPolicy({
+      walletId,
+      parentWalletId,
+      rules: [],
+    } as never);
+
+    const blockedTx = {
+      operations: [{ type: "payment", destination: "GBLOCKED", amount: "10" }],
+    } as unknown as Transaction;
+    const result = await engine.evaluate({ walletAddress: walletId, transaction: blockedTx });
+    expect(result.approved).toBe(false);
+    expect(result.approved === false && result.reason).toContain("GBLOCKED is on the blocklist");
+  });
+
+  it("gives child rules precedence over inherited parent rules of the same type", async () => {
+    const engine = new PolicyEngine();
+    await engine.addPolicy(createBlocklistPolicy(parentWalletId, ["GBLOCKED"]));
+    await engine.addPolicy({
+      walletId,
+      parentWalletId,
+      rules: [createBlocklistPolicy(walletId, ["GOTHERBLOCKED"]).rules[0]],
+    } as never);
+
+    const parentBlockedTx = {
+      operations: [{ type: "payment", destination: "GBLOCKED", amount: "10" }],
+    } as unknown as Transaction;
+    expect(
+      (await engine.evaluate({ walletAddress: walletId, transaction: parentBlockedTx })).approved,
+    ).toBe(true);
+
+    const childBlockedTx = {
+      operations: [{ type: "payment", destination: "GOTHERBLOCKED", amount: "10" }],
+    } as unknown as Transaction;
+    const result = await engine.evaluate({ walletAddress: walletId, transaction: childBlockedTx });
+    expect(result.approved).toBe(false);
+    expect(result.approved === false && result.reason).toContain(
+      "GOTHERBLOCKED is on the blocklist",
+    );
+  });
+
+  it("reports a missing parent policy", async () => {
+    const engine = new PolicyEngine();
+    await engine.addPolicy({
+      walletId,
+      parentWalletId: "GMISSINGPARENT",
+      rules: [],
+    } as never);
+
+    const result = await engine.evaluate({
+      walletAddress: walletId,
+      transaction: { operations: [] } as unknown as Transaction,
+    });
+    expect(result.approved).toBe(false);
+    expect(result.approved === false && result.reason).toContain("POLICY_PARENT_NOT_FOUND");
+  });
+
+  it("detects inheritance cycles", async () => {
+    const engine = new PolicyEngine();
+    await engine.addPolicy({ walletId, parentWalletId, rules: [] } as never);
+    await engine.addPolicy({ walletId: parentWalletId, parentWalletId: walletId, rules: [] } as never);
+
+    const result = await engine.evaluate({
+      walletAddress: walletId,
+      transaction: { operations: [] } as unknown as Transaction,
+    });
+    expect(result.approved).toBe(false);
+    expect(result.approved === false && result.reason).toContain("POLICY_INHERITANCE_CYCLE");
+  });
+
+  it("rejects self-referential inheritance", async () => {
+    const engine = new PolicyEngine();
+    await expect(
+      engine.addPolicy({ walletId, parentWalletId: walletId, rules: [] } as never),
+    ).rejects.toThrow(/POLICY_INHERITANCE_CYCLE/);
+  });
+});
+
+describe("PolicyEngine asset issuer allowlists (#647)", () => {
+  const walletId = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+  const issuer = "GISSUERAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+  const otherIssuer = "GOTHERISSUERAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+  it("approves assets whose code and issuer are both allowlisted", () => {
+    const engine = new PolicyEngine();
+    engine.addPolicy(
+      createAssetAllowlistPolicy(walletId, ["USDC"], { allowedIssuers: [issuer] }),
+    );
+
+    const tx = {
+      operations: [
+        { type: "payment", destination: "GDEST", amount: "10", asset: `USDC:${issuer}` },
+      ],
+    } as unknown as Transaction;
+    expect(engine.evaluate({ walletAddress: walletId, transaction: tx }).approved).toBe(true);
+  });
+
+  it("rejects assets from a non-allowlisted issuer", () => {
+    const engine = new PolicyEngine();
+    engine.addPolicy(
+      createAssetAllowlistPolicy(walletId, ["USDC"], { allowedIssuers: [issuer] }),
+    );
+
+    const tx = {
+      operations: [
+        { type: "payment", destination: "GDEST", amount: "10", asset: `USDC:${otherIssuer}` },
+      ],
+    } as unknown as Transaction;
+    const result = engine.evaluate({ walletAddress: walletId, transaction: tx });
+    expect(result.approved).toBe(false);
+    expect(result.approved === false && result.reason).toContain("ASSET_ISSUER_NOT_ALLOWED");
+  });
+
+  it("rejects assets from a denylisted issuer", () => {
+    const engine = new PolicyEngine();
+    engine.addPolicy(
+      createAssetAllowlistPolicy(walletId, ["USDC"], { deniedIssuers: [otherIssuer] }),
+    );
+
+    const tx = {
+      operations: [
+        { type: "payment", destination: "GDEST", amount: "10", asset: `USDC:${otherIssuer}` },
+      ],
+    } as unknown as Transaction;
+    const result = engine.evaluate({ walletAddress: walletId, transaction: tx });
+    expect(result.approved).toBe(false);
+    expect(result.approved === false && result.reason).toContain("ASSET_ISSUER_DENIED");
+  });
+
+  it("treats empty issuer lists as unrestricted", () => {
+    const engine = new PolicyEngine();
+    engine.addPolicy(
+      createAssetAllowlistPolicy(walletId, ["USDC"], { allowedIssuers: [], deniedIssuers: [] }),
+    );
+
+    const tx = {
+      operations: [
+        { type: "payment", destination: "GDEST", amount: "10", asset: `USDC:${otherIssuer}` },
+      ],
+    } as unknown as Transaction;
+    expect(engine.evaluate({ walletAddress: walletId, transaction: tx }).approved).toBe(true);
+  });
+
+  it("rejects invalid issuer addresses in configuration", () => {
+    const engine = new PolicyEngine();
+    expect(() =>
+      createAssetAllowlistPolicy(walletId, ["USDC"], { allowedIssuers: ["not-an-address"] }),
+    ).toThrow(/INVALID_ISSUER_ADDRESS/);
+    expect(() =>
+      createAssetAllowlistPolicy(walletId, ["USDC"], { deniedIssuers: ["123"] }),
+    ).toThrow(/INVALID_ISSUER_ADDRESS/);
+    expect(engine).toBeDefined();
+  });
+
+  it("still enforces asset-code restrictions alongside issuer checks", () => {
+    const engine = new PolicyEngine();
+    engine.addPolicy(
+      createAssetAllowlistPolicy(walletId, ["USDC"], { allowedIssuers: [issuer] }),
+    );
+
+    const tx = {
+      operations: [
+        { type: "payment", destination: "GDEST", amount: "10", asset: `EURT:${issuer}` },
+      ],
+    } as unknown as Transaction;
+    const result = engine.evaluate({ walletAddress: walletId, transaction: tx });
+    expect(result.approved).toBe(false);
+    expect(result.approved === false && result.reason).toContain(
+      "Asset EURT is not on the allowlist",
+    );
+  });
+});
+
+describe("PolicyEngine destination memo requirements (#652)", () => {
+  const walletId = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+
+  const paymentTx = (memo?: string) =>
+    ({
+      operations: [{ type: "payment", destination: "GDEST", amount: "10", asset: "native" }],
+      memo,
+    }) as unknown as Transaction;
+
+  it("does not require a memo when the requirement is unset", () => {
+    const engine = new PolicyEngine();
+    engine.addPolicy(createAllowlistPolicy(walletId, ["GDEST"]));
+
+    expect(engine.evaluate({ walletAddress: walletId, transaction: paymentTx() }).approved).toBe(
+      true,
+    );
+  });
+
+  it("rejects payments missing a required memo", () => {
+    const engine = new PolicyEngine();
+    engine.addPolicy(createAllowlistPolicy(walletId, ["GDEST"], { requireMemo: true }));
+
+    const result = engine.evaluate({ walletAddress: walletId, transaction: paymentTx() });
+    expect(result.approved).toBe(false);
+    expect(result.approved === false && result.reason).toContain("MEMO_REQUIRED");
+  });
+
+  it("approves payments with a memo that satisfies the requirement", () => {
+    const engine = new PolicyEngine();
+    engine.addPolicy(createAllowlistPolicy(walletId, ["GDEST"], { requireMemo: true }));
+
+    expect(
+      engine.evaluate({ walletAddress: walletId, transaction: paymentTx("invoice-42") }).approved,
+    ).toBe(true);
+  });
+
+  it("enforces memo length boundaries", () => {
+    const engine = new PolicyEngine();
+    engine.addPolicy(
+      createAllowlistPolicy(walletId, ["GDEST"], { requireMemo: true, memoMaxLength: 5 }),
+    );
+
+    expect(
+      engine.evaluate({ walletAddress: walletId, transaction: paymentTx("12345") }).approved,
+    ).toBe(true);
+
+    const tooLong = engine.evaluate({
+      walletAddress: walletId,
+      transaction: paymentTx("123456"),
+    });
+    expect(tooLong.approved).toBe(false);
+    expect(tooLong.approved === false && tooLong.reason).toContain("MEMO_TOO_LONG");
+  });
+
+  it("enforces memo format when a pattern is configured", () => {
+    const engine = new PolicyEngine();
+    engine.addPolicy(
+      createAllowlistPolicy(walletId, ["GDEST"], {
+        requireMemo: true,
+        memoPattern: "^INV-[0-9]+$",
+      }),
+    );
+
+    expect(
+      engine.evaluate({ walletAddress: walletId, transaction: paymentTx("INV-123") }).approved,
+    ).toBe(true);
+
+    const invalid = engine.evaluate({
+      walletAddress: walletId,
+      transaction: paymentTx("bad-memo"),
+    });
+    expect(invalid.approved).toBe(false);
+    expect(invalid.approved === false && invalid.reason).toContain("MEMO_INVALID_FORMAT");
+  });
+
+  it("rejects invalid memo configuration", () => {
+    expect(() =>
+      createAllowlistPolicy(walletId, ["GDEST"], { requireMemo: true, memoMaxLength: 0 }),
+    ).toThrow(/INVALID_MEMO_CONFIG/);
+    expect(() =>
+      createAllowlistPolicy(walletId, ["GDEST"], { requireMemo: true, memoPattern: "([a-z" }),
+    ).toThrow(/INVALID_MEMO_CONFIG/);
+  });
+});

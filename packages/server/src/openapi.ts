@@ -192,7 +192,13 @@ export const openApiSpec = {
           "Every policy evaluation returns a stable, machine-readable reason code (see the " +
           "PolicyEvaluationReasonCode schema) so SDK consumers can branch on outcomes without parsing " +
           "human-readable messages. Reason codes are additive: new codes may be introduced in future " +
-          "releases, so consumers should treat unknown codes as a generic denial.",
+          "releases, so consumers should treat unknown codes as a generic denial. " +
+          "Policy activation and expiry windows are enforced during evaluation: a policy whose " +
+          "activationAt is in the future or whose expiresAt has passed is not applied, and the " +
+          "request is denied with POLICY_NOT_ACTIVE or POLICY_EXPIRED respectively. " +
+          "Inherited policies are resolved before evaluation (child overrides parent); asset " +
+          "issuer allowlists/denylists and destination memo requirements are enforced as part of " +
+          "the same evaluation pass.",
         requestBody: {
           required: true,
           content: {
@@ -244,7 +250,11 @@ export const openApiSpec = {
           "403": {
             description:
               "Transaction denied by policy rules. The response includes a stable reasonCode " +
-              "(see PolicyEvaluationReasonCode) and a human-readable reason.",
+              "(see PolicyEvaluationReasonCode) and a human-readable reason. " +
+              "Denials caused by activation/expiry windows report POLICY_NOT_ACTIVE or " +
+              "POLICY_EXPIRED; denials caused by asset issuer restrictions report " +
+              "ASSET_ISSUER_NOT_ALLOWED or ASSET_ISSUER_DENIED; denials caused by a missing or " +
+              "mismatched destination memo report MEMO_REQUIRED or MEMO_MISMATCH.",
             content: {
               "application/json": {
                 schema: {
@@ -302,7 +312,8 @@ export const openApiSpec = {
         description:
           "Validates and co-signs multiple transactions in a single request. Policies are evaluated atomically across all items; the response reports per-item results, including item-level policy failures. " +
           "Each item result carries a stable reasonCode (see PolicyEvaluationReasonCode) in addition " +
-          "to the legacy code field.",
+          "to the legacy code field. Activation/expiry window, inheritance, asset issuer, and " +
+          "destination memo failures are reported per item using the same reason codes as POST /cosign.",
         requestBody: {
           required: true,
           content: {
@@ -399,6 +410,9 @@ export const openApiSpec = {
           "document suitable for storage, review, or transfer to another Lumen deployment. " +
           "The exported document embeds a schemaVersion and a content digest so that imports can " +
           "be validated deterministically. " +
+          "The exported document includes the policy's activationAt/expiresAt window, its " +
+          "parentId and explicit overrides when the policy inherits from a parent, asset issuer " +
+          "allowlist/denylist fields on asset allowlist rules, and memoRequirement on payment rules. " +
           "Requires admin RBAC; non-admin callers receive 403. " +
           "Failure semantics: an unknown policy or version returns 404; an unknown network/workload " +
           "identifier returns 400; if the policy store cannot be read the endpoint returns 500.",
@@ -462,6 +476,11 @@ export const openApiSpec = {
           "supported, all required fields must be present with the correct types, rule bounds must " +
           "be within their allowed ranges, and the embedded content digest must match the document " +
           "body. " +
+          "Additional validation covers the activation/expiry window (activationAt must be a valid " +
+          "ISO-8601 timestamp and, when both are present, must not be later than expiresAt), " +
+          "inheritance (parentId must reference an existing policy version and the inheritance " +
+          "chain must not contain a cycle), asset issuer allowlist/denylist entries (each must be a " +
+          "valid Stellar public key), and memoRequirement values. " +
           "By default the import creates a new policy version in DRAFT state and does not change the " +
           "active policy; set activate=true to promote the imported version to active immediately " +
           "(subject to the same approval rules as any other activation). " +
@@ -551,7 +570,10 @@ export const openApiSpec = {
             description:
               "Policy document failed schema validation. No policy is written. code is " +
               "SCHEMA_VALIDATION_FAILED, UNSUPPORTED_SCHEMA_VERSION, or DIGEST_MISMATCH; " +
-              "errors lists each individual validation failure.",
+              "errors lists each individual validation failure. Validation failures include " +
+              "malformed activationAt/expiresAt timestamps, activationAt later than expiresAt, " +
+              "unknown or cyclic parentId references, invalid issuer public keys in asset " +
+              "allowlist/denylist fields, and invalid memoRequirement values.",
             content: {
               "application/json": {
                 schema: {
@@ -1007,52 +1029,4 @@ export const openApiSpec = {
           "503": {
             description:
               "Sponsor account is not configured on this server, or no sponsor account is " +
-              "configured for the requested network/workload combination",
-          },
-        },
-      },
-    },
-    "/sponsor/reconcile": {
-      post: {
-        summary: "Reconcile Sponsor Balances Against Internal Records",
-        description:
-          "Reconciles the on-chain balance of a sponsor account against the internal sponsorship " +
-          "ledger (recorded top-ups, withdrawals, and reserve exposure). The response reports the " +
-          "on-chain balance, the internally recorded balance, the signed difference, and a list of " +
-          "discrepancies with per-entry explanations. " +
-          "Requires admin RBAC; non-admin callers receive 403. " +
-          "The reconciliation is read-only: it never mutates the internal ledger or submits " +
-          "transactions. " +
-          "When multiple sponsor accounts are configured, the reconciliation is scoped to the " +
-          "account selected by the network and workload parameters; if neither is supplied the " +
-          "default sponsor account for the server's default network is used. " +
-          "Failure semantics: if the sponsor account is not configured the endpoint returns 503; " +
-          "if Horizon is unreachable or returns an error the endpoint returns 502 and no partial " +
-          "result is returned; if the internal ledger cannot be read the endpoint returns 500.",
-        security: [{ bearerAuth: [] }],
-        requestBody: {
-          required: false,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                properties: {
-                  network: {
-                    type: "string",
-                    description:
-                      "Select the sponsor account configured for this network. Defaults to the " +
-                      "server's configured default network.",
-                    example: "testnet",
-                  },
-                  workload: {
-                    type: "string",
-                    description:
-                      "Select the sponsor account dedicated to this workload. When omitted, the " +
-                      "network's default sponsor account is used.",
-                    example: "payroll",
-                  },
-                  tolerance: {
-                    type: "string",
-                    pattern: "^\\d+(\\.\\d+)?$",
-                    description:
-                      "Absolute tolerance, expressed as a decimal string in the native asset (XLM). " +
+              "configured for the

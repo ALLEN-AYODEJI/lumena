@@ -29,11 +29,60 @@ export const FeeBumpRequestSchema = z.object({
   xdr: z.string().min(1, "xdr is required"),
 });
 
+/**
+ * Destination memo requirement for payment policies (#652).
+ *
+ * - `required`: when true, a destination memo must be present on the payment.
+ * - `type`: optional memo type restriction (e.g. "text", "id", "hash").
+ * - `pattern`: optional regular expression the memo must match.
+ * - `maxLength`: optional maximum memo length (1..64).
+ */
+export const MEMO_TYPES = ["text", "id", "hash", "return"] as const;
+export type MemoType = (typeof MEMO_TYPES)[number];
+
+export const MEMO_MAX_LENGTH_LIMIT = 64;
+
+const MemoRequirementSchema = z.object({
+  required: z.boolean(),
+  type: z
+    .enum(MEMO_TYPES, {
+      message: `memoRequirement.type must be one of: ${MEMO_TYPES.join(", ")}`,
+    })
+    .optional(),
+  pattern: z
+    .string()
+    .min(1, "memoRequirement.pattern must not be empty")
+    .refine(
+      (val) => {
+        try {
+          new RegExp(val);
+          return true;
+        } catch {
+          return false;
+        }
+      },
+      { message: "memoRequirement.pattern must be a valid regular expression" },
+    )
+    .optional(),
+  maxLength: z
+    .number()
+    .int("memoRequirement.maxLength must be an integer")
+    .positive("memoRequirement.maxLength must be a positive integer")
+    .max(
+      MEMO_MAX_LENGTH_LIMIT,
+      `memoRequirement.maxLength must be at most ${MEMO_MAX_LENGTH_LIMIT}`,
+    )
+    .optional(),
+});
+
+export type MemoRequirement = z.infer<typeof MemoRequirementSchema>;
+
 const SpendLimitSchema = z.object({
   type: z.literal("spend_limit"),
   asset: z.string().min(1, "asset is required"),
   maxPerTx: z.string().regex(/^[0-9]+(?:\.[0-9]+)?$/, "maxPerTx must be a decimal string"),
   maxDaily: z.string().regex(/^[0-9]+(?:\.[0-9]+)?$/, "maxDaily must be a decimal string"),
+  memoRequirement: MemoRequirementSchema.optional(),
 });
 
 const VelocityRuleSchema = z.object({
@@ -56,11 +105,25 @@ const BlocklistRuleSchema = z.object({
     .min(1, "At least one destination is required"),
 });
 
+const AssetIssuerSchema = z
+  .string()
+  .refine((val) => StrKey.isValidEd25519PublicKey(val), {
+    message: "issuer must be a valid Stellar public key",
+  });
+
 const AssetAllowlistRuleSchema = z.object({
   type: z.literal("asset_allowlist"),
   assets: z
     .array(z.string().min(1, "asset must not be empty"))
     .min(1, "At least one asset is required"),
+  allowedIssuers: z
+    .array(AssetIssuerSchema)
+    .min(1, "At least one allowed issuer is required when provided")
+    .optional(),
+  deniedIssuers: z
+    .array(AssetIssuerSchema)
+    .min(1, "At least one denied issuer is required when provided")
+    .optional(),
 });
 
 const MaxOperationsRuleSchema = z.object({
@@ -71,6 +134,7 @@ const MaxOperationsRuleSchema = z.object({
 const FeeLimitRuleSchema = z.object({
   type: z.literal("fee_limit"),
   maxFeeStroops: z.number().int().positive("maxFeeStroops must be a positive integer"),
+  memoRequirement: MemoRequirementSchema.optional(),
 });
 
 const ContractAllowlistRuleSchema = z.object({
@@ -96,10 +160,36 @@ const PolicyRuleSchema = z.discriminatedUnion("type", [
   ContractAllowlistRuleSchema,
 ]);
 
-export const PolicyRequestSchema = z.object({
-  walletId: z.string().regex(/^G[A-Z2-7]{55}$/, "walletId must be a valid Stellar public key"),
-  rules: z.array(PolicyRuleSchema).min(1, "At least one rule is required"),
-});
+const IsoDateTimeSchema = z
+  .string()
+  .refine((val) => !Number.isNaN(Date.parse(val)), {
+    message: "must be a valid ISO 8601 datetime",
+  });
+
+export const PolicyRequestSchema = z
+  .object({
+    walletId: z.string().regex(/^G[A-Z2-7]{55}$/, "walletId must be a valid Stellar public key"),
+    rules: z.array(PolicyRuleSchema).min(1, "At least one rule is required"),
+    activationAt: IsoDateTimeSchema.optional(),
+    expiresAt: IsoDateTimeSchema.optional(),
+    parentId: z.string().min(1, "parentId must not be empty").optional(),
+    overrides: z
+      .array(z.string().min(1, "override must not be empty"))
+      .min(1, "At least one override is required when provided")
+      .optional(),
+  })
+  .refine(
+    (data) => {
+      if (data.activationAt === undefined || data.expiresAt === undefined) {
+        return true;
+      }
+      return Date.parse(data.expiresAt) > Date.parse(data.activationAt);
+    },
+    {
+      message: "expiresAt must be after activationAt",
+      path: ["expiresAt"],
+    },
+  );
 
 export type CosignRequest = z.infer<typeof CosignRequestSchema>;
 export type CosignBatchRequest = z.infer<typeof CosignBatchRequestSchema>;

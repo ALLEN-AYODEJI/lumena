@@ -46,8 +46,35 @@ export type PolicyRule =
   | UsdSpendLimit
   | VelocityRule
   | AllowlistRule
+  | AssetAllowlistRule
   | SessionKeyPolicyRule
   | TimeBoundsRule;
+
+/**
+ * Optional activation/expiry window shared by every rule and by the policy
+ * itself. All timestamps are Unix seconds (UTC).
+ *
+ * - `notBefore` (optional): the rule is inactive before this instant.
+ * - `expiresAt` (optional): the rule is inactive at or after this instant.
+ *
+ * Both bounds are inclusive of the start and exclusive of the end:
+ * `notBefore <= now < expiresAt`. When both are omitted the rule is always
+ * active (backwards-compatible default).
+ */
+export interface PolicyWindow {
+  notBefore?: number;
+  expiresAt?: number;
+}
+
+/**
+ * Optional inheritance metadata. A policy or rule may inherit from a parent
+ * policy (by id) and explicitly override individual rules.
+ */
+export interface PolicyInheritance {
+  parentPolicyId?: string;
+  /** Rule types that are explicitly overridden by this policy. */
+  overrides?: PolicyRule["type"][];
+}
 
 /**
  * Limits spend amounts for specific assets.
@@ -98,6 +125,36 @@ export interface VelocityRule {
 export interface AllowlistRule {
   type: "allowlist";
   destinations: string[]; // List of allowed destination Stellar G... public keys
+  /**
+   * Optional destination memo requirement. When present, the payment must
+   * carry a memo that satisfies the requirement.
+   */
+  memo?: DestinationMemoRequirement;
+}
+
+/**
+ * Destination memo requirement for payment policies.
+ *
+ * - `required`: when `true`, a memo must be present. Defaults to `false`.
+ * - `format`: optional regex the memo text must match (e.g. `^INV-[0-9]+$`).
+ * - `minLength` / `maxLength`: inclusive bounds on the memo text length.
+ */
+export interface DestinationMemoRequirement {
+  required?: boolean;
+  format?: string;
+  minLength?: number;
+  maxLength?: number;
+}
+
+/**
+ * Restricts outgoing payments to approved asset codes and/or approved asset
+ * issuers. Both lists are evaluated together: an asset is allowed only if it
+ * satisfies every configured restriction.
+ */
+export interface AssetAllowlistRule {
+  type: "asset_allowlist";
+  assets?: string[];   // Allowed asset codes ("native" for XLM)
+  issuers?: string[];  // Allowed asset issuer Stellar G... public keys
 }
 
 export interface SessionKeyPolicyRule {
@@ -113,6 +170,72 @@ export interface TimeBoundsRule {
   allowUnbounded?: boolean;
 }
 ```
+
+### Activation and expiry windows (#645)
+
+Every rule may carry an optional `window` (`PolicyWindow`). A policy may also
+carry a top-level `window` that applies to all of its rules.
+
+- **Defaults:** when `window` is omitted, or when `notBefore`/`expiresAt` are
+  omitted, the rule is always active. This preserves backwards compatibility
+  with existing policies.
+- **Boundary behavior:** the window is half-open — `notBefore <= now < expiresAt`.
+  A transaction evaluated exactly at `notBefore` is **allowed**; a transaction
+  evaluated exactly at `expiresAt` is **denied**.
+- **Inactive rules:** a rule whose window has not yet started or has already
+  expired is skipped during evaluation (it does not deny the transaction). If
+  every rule is inactive, the policy allows the transaction.
+- **Invalid windows:** `notBefore` must be less than `expiresAt` when both are
+  present; otherwise the policy is rejected at creation/import time with
+  `RULE_INVALID_INPUT`.
+
+### Policy inheritance and override precedence (#646)
+
+A policy may declare `inheritance.parentPolicyId` to inherit the rules of a
+parent policy. Inheritance is resolved at evaluation time.
+
+- **Precedence:** rules defined on the child policy always take precedence over
+  inherited rules of the same `type`. A child rule with the same `type` as an
+  inherited rule replaces it entirely (no field-level merging). Use
+  `inheritance.overrides` to make the override explicit; an implicit override
+  (same `type`, not listed) is still honored but logs a warning.
+- **Ordering:** inherited rules that are not overridden are evaluated after the
+  child's own rules, in the parent's declaration order.
+- **Cycle detection:** inheritance chains are walked with cycle detection. A
+  cycle (including a self-reference) is rejected with
+  `RULE_INHERITANCE_CYCLE`.
+- **Missing parent:** if `parentPolicyId` does not resolve to an existing
+  policy, evaluation fails closed with `RULE_INHERITANCE_PARENT_MISSING`.
+- **Depth limit:** inheritance chains deeper than 8 levels are rejected with
+  `RULE_INHERITANCE_CYCLE` to bound evaluation cost.
+
+### Asset issuer allowlists (#647)
+
+`asset_allowlist` rules accept an optional `issuers` array alongside `assets`.
+Both restrictions are combined with logical AND:
+
+- If only `assets` is configured, the asset code must be in `assets`.
+- If only `issuers` is configured, the asset issuer must be in `issuers`.
+- If both are configured, the asset must satisfy **both** restrictions.
+- `native` (XLM) has no issuer and therefore fails an `issuers` restriction
+  unless `native` is explicitly listed in `assets` and the rule has no
+  `issuers` restriction.
+- A failure of either restriction returns `RULE_ASSET_NOT_ALLOWED`; the
+  `reason` string identifies which restriction failed.
+
+### Destination memo requirements (#652)
+
+`allowlist` rules may carry a `memo` requirement:
+
+- `required` defaults to `false`. When `true`, a payment without a memo is
+  denied with `RULE_MEMO_REQUIRED`.
+- `format` is a regular expression the memo text must match; a mismatch is
+  denied with `RULE_MEMO_FORMAT_INVALID`.
+- `minLength` / `maxLength` are inclusive bounds on the memo text length; a
+  violation is denied with `RULE_MEMO_LENGTH_INVALID`.
+- When `memo` is omitted, no memo checks are performed (backwards-compatible
+  default).
+- Memo checks run only after the destination itself is approved.
 
 ---
 
@@ -255,6 +378,40 @@ Integrators can use the JSON schema below to validate payloads or autogenerate c
                 "description": "Stellar public address (G...)."
               },
               "description": "Approved destination addresses."
+            },
+            "memo": {
+              "type": "object",
+              "properties": {
+                "required": { "type": "boolean", "default": false },
+                "format": { "type": "string" },
+                "minLength": { "type": "integer", "minimum": 0 },
+                "maxLength": { "type": "integer", "minimum": 0 }
+              },
+              "description": "Optional destination memo requirement."
+            }
+          }
+        },
+        {
+          "title": "AssetAllowlistRule",
+          "type": "object",
+          "required": ["type"],
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "asset_allowlist"
+            },
+            "assets": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Allowed asset codes. Use 'native' for XLM."
+            },
+            "issuers": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^G[A-Z2-7]{55}$"
+              },
+              "description": "Allowed asset issuer addresses."
             }
           }
         }
@@ -590,6 +747,76 @@ Restricts outgoing payments to a specific set of safe addresses (e.g. withdrawal
         "GBL7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2KGD3Y2Z5XQ7Y6F3",
         "GC2X2Z5XQ7Y6F3T3C7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2K"
       ]
+    }
+  ]
+}
+```
+
+### Activation and Expiry Window Policy (#645)
+
+Rules can be scoped to a time window. The rule below is only enforced between
+2026-08-01T00:00:00Z and 2026-09-01T00:00:00Z (Unix seconds).
+
+```json
+{
+  "walletId": "GD3Y2Z5XQ7Y6F3T3C7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2K",
+  "rules": [
+    {
+      "type": "spend_limit",
+      "asset": "native",
+      "maxPerTx": "50",
+      "maxDaily": "200",
+      "window": { "notBefore": 1785542400, "expiresAt": 1788220800 }
+    }
+  ]
+}
+```
+
+### Inherited Policy with Explicit Override (#646)
+
+```json
+{
+  "walletId": "GD3Y2Z5XQ7Y6F3T3C7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2K",
+  "inheritance": {
+    "parentPolicyId": "c1a2e3f4-5b6c-7d8e-9f0a-1b2c3d4e5f6a",
+    "overrides": ["spend_limit"]
+  },
+  "rules": [
+    {
+      "type": "spend_limit",
+      "asset": "native",
+      "maxPerTx": "25",
+      "maxDaily": "100"
+    }
+  ]
+}
+```
+
+### Asset Issuer Allowlist Policy (#647)
+
+```json
+{
+  "walletId": "GD3Y2Z5XQ7Y6F3T3C7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2K",
+  "rules": [
+    {
+      "type": "asset_allowlist",
+      "assets": ["USDC", "EURC"],
+      "issuers": ["GBL7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2KGD3Y2Z5XQ7Y6F3"]
+    }
+  ]
+}
+```
+
+### Destination Memo Requirement Policy (#652)
+
+```json
+{
+  "walletId": "GD3Y2Z5XQ7Y6F3T3C7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2K",
+  "rules": [
+    {
+      "type": "allowlist",
+      "destinations": ["GC2X2Z5XQ7Y6F3T3C7F5N5YUXW2QZQXUYQ7C5W4F5A6S7D8F9G0H1J2K"],
+      "memo": { "required": true, "format": "^INV-[0-9]+$", "minLength": 5, "maxLength": 32 }
     }
   ]
 }
@@ -1078,6 +1305,12 @@ export type PolicyEvaluationReasonCode =
   | "RULE_FEE_LIMIT_EXCEEDED"
   | "RULE_CONTRACT_NOT_ALLOWED"
   | "RULE_CONTRACT_FUNCTION_NOT_ALLOWED"
+  | "RULE_RULE_INACTIVE"
+  | "RULE_INHERITANCE_CYCLE"
+  | "RULE_INHERITANCE_PARENT_MISSING"
+  | "RULE_MEMO_REQUIRED"
+  | "RULE_MEMO_FORMAT_INVALID"
+  | "RULE_MEMO_LENGTH_INVALID"
   | "RULE_INVALID_INPUT";
 
 export interface PolicyEvaluationResult {
@@ -1110,6 +1343,12 @@ export interface PolicyEvaluationResult {
 | `RULE_FEE_LIMIT_EXCEEDED` | `false` | `feeStroops` exceeds `maxFeeStroops`. |
 | `RULE_CONTRACT_NOT_ALLOWED` | `false` | `contractId` is not in a `contract_allowlist` rule. |
 | `RULE_CONTRACT_FUNCTION_NOT_ALLOWED` | `false` | `function` is not in `allowedFunctions`. |
+| `RULE_RULE_INACTIVE` | `true` | Informational: the rule was skipped because `now` is outside its activation/expiry window. |
+| `RULE_INHERITANCE_CYCLE` | `false` | The inheritance chain contains a cycle or exceeds the maximum depth. |
+| `RULE_INHERITANCE_PARENT_MISSING` | `false` | `inheritance.parentPolicyId` does not resolve to an existing policy (fails closed). |
+| `RULE_MEMO_REQUIRED` | `false` | The payment has no memo but the allowlist rule requires one. |
+| `RULE_MEMO_FORMAT_INVALID` | `false` | The memo text does not match the configured `format` regex. |
+| `RULE_MEMO_LENGTH_INVALID` | `false` | The memo text length is outside `minLength`/`maxLength`. |
 | `RULE_INVALID_INPUT` | `false` | The transaction or rule payload is malformed (e.g. non-numeric amount). |
 
 ### Failure semantics
@@ -1122,6 +1361,12 @@ export interface PolicyEvaluationResult {
   to `POLICY_ALLOWED`.
 - `reasonCode` is always present on a result, including when `allowed` is
   `true`.
+- Rules outside their activation/expiry window are skipped, never denied; a
+  policy whose rules are all inactive allows the transaction.
+- Inheritance resolution failures (`RULE_INHERITANCE_CYCLE`,
+  `RULE_INHERITANCE_PARENT_MISSING`) always fail closed.
+- Memo requirement failures are reported only after the destination itself is
+  approved.
 
 ### Example
 
@@ -1217,6 +1462,14 @@ The import document is validated against the `CreatePolicyRequest` schema in
   `maxOperations`, `maxFeeStroops`) must be integers within their documented
   minimums.
 - Unknown properties on rule objects are rejected.
+- `window.notBefore` and `window.expiresAt`, when present, must be non-negative
+  integers and `notBefore` must be less than `expiresAt`.
+- `inheritance.parentPolicyId`, when present, must be a non-empty string.
+- `memo.minLength` and `memo.maxLength`, when present, must be non-negative
+  integers and `minLength` must be less than or equal to `maxLength`.
+- `memo.format`, when present, must be a valid regular expression.
+- `asset_allowlist.issuers`, when present, must contain only valid Stellar
+  G-addresses.
 
 ### Failure semantics
 

@@ -16,6 +16,25 @@ import type {
 import type { PolicyReasonCode } from "@lumen/types";
 import { validateTimeBounds } from "@lumen/core";
 
+/**
+ * Payment rule with optional destination memo requirements.
+ */
+export interface MemoRequirement {
+  /** When true, a transaction memo must be present. */
+  required?: boolean;
+  /** Required memo type. */
+  type?: "text" | "id" | "hash" | "return";
+  /** Regular expression the memo value must match. */
+  pattern?: string;
+  /** Maximum memo value length. */
+  maxLength?: number;
+}
+
+export interface PaymentRule {
+  type: "payment";
+  memoRequirement?: MemoRequirement;
+}
+
 export interface EvaluateOpts {
   walletAddress: string;
   transaction: Transaction;
@@ -23,6 +42,12 @@ export interface EvaluateOpts {
   redactAmounts?: boolean;
   /** Maximum number of trace entries to record (defaults to 50). */
   maxTraceEntries?: number;
+  /**
+   * Injectable clock returning the current time in epoch milliseconds.
+   * Defaults to `Date.now`. Used to evaluate policy activation/expiry
+   * windows and session-key expiry deterministically.
+   */
+  now?: () => number;
 }
 
 export interface EvaluateAuthEntryOpts {
@@ -93,6 +118,53 @@ const REDACTED_AMOUNT = "[redacted]";
 
 export interface PolicyEngineOptions {
   defaultPolicy?: "allow" | "deny";
+  /**
+   * Injectable clock returning the current time in epoch milliseconds.
+   * Defaults to `Date.now`. Individual evaluations may override this via
+   * `EvaluateOpts.now`.
+   */
+  now?: () => number;
+}
+
+/**
+ * Activation/expiry window semantics for a policy:
+ * - `activationAt` is inclusive: the policy is active when `now >= activationAt`.
+ * - `expiresAt` is exclusive: the policy is expired when `now >= expiresAt`.
+ * Both values are epoch milliseconds. A missing bound means unbounded.
+ */
+export interface PolicyWindow {
+  activationAt?: number;
+  expiresAt?: number;
+}
+
+/**
+ * Explicit override applied when resolving an inherited policy. Overrides are
+ * applied after the parent chain has been merged, with child-wins precedence.
+ */
+export interface PolicyOverride {
+  /** Rule type to override (e.g. "spend_limit"). */
+  type: PolicyRule["type"];
+  /** Replacement rule. When omitted, the matching rule is removed. */
+  rule?: PolicyRule;
+}
+
+/**
+ * A policy that may inherit rules from a parent policy and apply explicit
+ * overrides on top of the inherited rules.
+ */
+export interface InheritablePolicy extends Policy {
+  parentId?: string;
+  overrides?: PolicyOverride[];
+  activationAt?: number;
+  expiresAt?: number;
+}
+
+export interface ResolvedPolicyResult {
+  policy: Policy | null;
+  /** Chain of policy ids from root to leaf, when resolution succeeded. */
+  chain: string[];
+  error?: string;
+  errorCode?: PolicyReasonCode;
 }
 
 /**
@@ -233,6 +305,63 @@ export function validatePolicyRules(
         if (!Array.isArray(r.assets) || !r.assets.every(isNonEmptyString)) {
           errors.push(`${prefix}.assets must be an array of strings`);
         }
+        if (
+          r.allowedIssuers !== undefined &&
+          (!Array.isArray(r.allowedIssuers) || !r.allowedIssuers.every(isNonEmptyString))
+        ) {
+          errors.push(`${prefix}.allowedIssuers must be an array of strings`);
+        }
+        if (
+          r.deniedIssuers !== undefined &&
+          (!Array.isArray(r.deniedIssuers) || !r.deniedIssuers.every(isNonEmptyString))
+        ) {
+          errors.push(`${prefix}.deniedIssuers must be an array of strings`);
+        }
+        break;
+      case "payment":
+        if (r.memoRequirement !== undefined) {
+          if (!r.memoRequirement || typeof r.memoRequirement !== "object") {
+            errors.push(`${prefix}.memoRequirement must be an object`);
+          } else {
+            const memo = r.memoRequirement as Record<string, unknown>;
+            if (memo.required !== undefined && typeof memo.required !== "boolean") {
+              errors.push(`${prefix}.memoRequirement.required must be a boolean`);
+            }
+            if (
+              memo.type !== undefined &&
+              memo.type !== "text" &&
+              memo.type !== "id" &&
+              memo.type !== "hash" &&
+              memo.type !== "return"
+            ) {
+              errors.push(`${prefix}.memoRequirement.type is not a known memo type`);
+            }
+            if (memo.pattern !== undefined && typeof memo.pattern !== "string") {
+              errors.push(`${prefix}.memoRequirement.pattern must be a string`);
+            }
+            if (
+              memo.maxLength !== undefined &&
+              (!isFiniteNumber(memo.maxLength) || memo.maxLength < 0)
+            ) {
+              errors.push(`${prefix}.memoRequirement.maxLength must be a non-negative number`);
+            }
+          }
+        }
+        break;
+      case "policy_window":
+        if (r.activationAt !== undefined && !isFiniteNumber(r.activationAt)) {
+          errors.push(`${prefix}.activationAt must be a number`);
+        }
+        if (r.expiresAt !== undefined && !isFiniteNumber(r.expiresAt)) {
+          errors.push(`${prefix}.expiresAt must be a number`);
+        }
+        if (
+          isFiniteNumber(r.activationAt) &&
+          isFiniteNumber(r.expiresAt) &&
+          r.expiresAt <= r.activationAt
+        ) {
+          errors.push(`${prefix}.expiresAt must be greater than activationAt`);
+        }
         break;
       case "session_key":
         if (!isNonEmptyString(r.sessionPublicKey)) {
@@ -276,6 +405,7 @@ export function validatePolicyRules(
 export class PolicyEngine {
   private policies: Map<string, Policy> = new Map();
   private readonly defaultPolicy: "allow" | "deny";
+  private readonly clock: () => number;
 
   // In-memory tracking for spend limit and velocity
   private readonly spendTracking: Map<
@@ -285,20 +415,26 @@ export class PolicyEngine {
   private readonly velocityTracking: Map<string, number[]> = new Map();
   private readonly sessionSpendTracking: Map<string, number> = new Map();
 
+  // Cache of resolved (inheritance-merged) policies keyed by walletId.
+  private readonly resolvedCache: Map<string, Policy> = new Map();
+
   constructor(options: PolicyEngineOptions = {}) {
     this.defaultPolicy = options.defaultPolicy ?? "allow";
+    this.clock = options.now ?? (() => Date.now());
   }
 
   addPolicy(policy: Policy): void {
     // Store the policy as-is so that the `version` field (used for ETag-based
     // optimistic concurrency control in the server) is preserved unchanged.
     this.policies.set(policy.walletId, policy);
+    this.resolvedCache.clear();
   }
 
   removePolicy(walletId: string): void {
     this.policies.delete(walletId);
     this.spendTracking.delete(walletId);
     this.velocityTracking.delete(walletId);
+    this.resolvedCache.clear();
   }
 
   /**
@@ -325,6 +461,149 @@ export class PolicyEngine {
     this.spendTracking.clear();
     this.velocityTracking.clear();
     this.sessionSpendTracking.clear();
+    this.resolvedCache.clear();
+  }
+
+  /**
+   * Resolve a policy, walking its `parentId` chain and applying explicit
+   * `overrides` with child-wins precedence.
+   *
+   * Resolution order: root rules first, then each descendant's rules (which
+   * replace same-typed rules from the parent), then the descendant's explicit
+   * `overrides` (which replace or remove matching rules). Results are cached
+   * until the policy set is mutated.
+   *
+   * Failure semantics (fail closed):
+   * - Missing parent -> `INHERITANCE_PARENT_MISSING`
+   * - Cycle in the chain -> `INHERITANCE_CYCLE`
+   */
+  resolvePolicy(walletId: string): ResolvedPolicyResult {
+    const cached = this.resolvedCache.get(walletId);
+    if (cached) {
+      return { policy: cached, chain: this.buildChain(walletId) };
+    }
+
+    const chain: string[] = [];
+    const seen = new Set<string>();
+    let currentId: string | undefined = walletId;
+    const chainPolicies: InheritablePolicy[] = [];
+
+    while (currentId !== undefined) {
+      if (seen.has(currentId)) {
+        return {
+          policy: null,
+          chain,
+          error: `Policy inheritance cycle detected at ${currentId}`,
+          errorCode: "INHERITANCE_CYCLE",
+        };
+      }
+      seen.add(currentId);
+      const policy = this.policies.get(currentId) as InheritablePolicy | undefined;
+      if (!policy) {
+        return {
+          policy: null,
+          chain,
+          error: `Policy parent ${currentId} not found`,
+          errorCode: "INHERITANCE_PARENT_MISSING",
+        };
+      }
+      chain.push(currentId);
+      chainPolicies.push(policy);
+      currentId = policy.parentId;
+    }
+
+    // Merge from root to leaf so that children win over parents.
+    const merged: PolicyRule[] = [];
+    for (let i = chainPolicies.length - 1; i >= 0; i--) {
+      const p = chainPolicies[i];
+      if (Array.isArray(p.rules)) {
+        for (const rule of p.rules) {
+          const existingIndex = merged.findIndex((r) => r.type === rule.type);
+          if (existingIndex >= 0) {
+            merged[existingIndex] = rule;
+          } else {
+            merged.push(rule);
+          }
+        }
+      }
+      if (Array.isArray(p.overrides)) {
+        for (const override of p.overrides) {
+          const existingIndex = merged.findIndex((r) => r.type === override.type);
+          if (override.rule === undefined) {
+            if (existingIndex >= 0) {
+              merged.splice(existingIndex, 1);
+            }
+          } else if (existingIndex >= 0) {
+            merged[existingIndex] = override.rule;
+          } else {
+            merged.push(override.rule);
+          }
+        }
+      }
+    }
+
+    const leaf = chainPolicies[0];
+    const resolved: Policy = {
+      ...leaf,
+      rules: merged,
+    };
+    this.resolvedCache.set(walletId, resolved);
+    return { policy: resolved, chain };
+  }
+
+  private buildChain(walletId: string): string[] {
+    const chain: string[] = [];
+    const seen = new Set<string>();
+    let currentId: string | undefined = walletId;
+    while (currentId !== undefined && !seen.has(currentId)) {
+      seen.add(currentId);
+      const policy = this.policies.get(currentId) as InheritablePolicy | undefined;
+      if (!policy) break;
+      chain.push(currentId);
+      currentId = policy.parentId;
+    }
+    return chain;
+  }
+
+  /**
+   * Evaluate a policy's activation/expiry window against the effective clock.
+   * Returns `null` when the policy is active, or a rejection result otherwise.
+   */
+  private evaluatePolicyWindow(
+    policy: Policy,
+    opts: EvaluateOpts,
+  ): EvaluateResult | null {
+    const window = policy as unknown as PolicyWindow;
+    const now = this.getNow(opts);
+
+    if (typeof window.activationAt === "number" && Number.isFinite(window.activationAt)) {
+      if (now < window.activationAt) {
+        return {
+          approved: false,
+          reason: `Policy is not active until ${new Date(window.activationAt).toISOString()}`,
+          reasonCode: "POLICY_NOT_ACTIVE",
+        };
+      }
+    }
+
+    if (typeof window.expiresAt === "number" && Number.isFinite(window.expiresAt)) {
+      if (now >= window.expiresAt) {
+        return {
+          approved: false,
+          reason: `Policy expired at ${new Date(window.expiresAt).toISOString()}`,
+          reasonCode: "POLICY_EXPIRED",
+        };
+      }
+    }
+
+    return null;
+  }
+
+  private getNow(opts?: EvaluateOpts): number {
+    if (opts && typeof opts.now === "function") {
+      return opts.now();
+    }
+    return this.clock();
   }
 
   /**
@@ -372,7 +651,16 @@ export class PolicyEngine {
         };
       }
 
-      const policy = this.policies.get(opts.walletAddress);
+      const resolved = this.resolvePolicy(opts.walletAddress);
+      if (resolved.errorCode) {
+        return {
+          approved: false,
+          reason: resolved.error,
+          reasonCode: resolved.errorCode,
+          results: [],
+        };
+      }
+      const policy = resolved.policy;
 
       if (!policy) {
         const approved = this.defaultPolicy === "allow";
@@ -393,6 +681,11 @@ export class PolicyEngine {
           reasonCode: "MALFORMED_POLICY",
           results: [],
         };
+      }
+
+      const windowResult = this.evaluatePolicyWindow(policy, opts);
+      if (windowResult) {
+        return { ...windowResult, results: [] };
       }
 
       return this.evaluateWithDetails(opts);
@@ -420,7 +713,17 @@ export class PolicyEngine {
         };
       }
 
-      const policy = this.policies.get(opts.walletAddress);
+      const resolved = this.resolvePolicy(opts.walletAddress);
+      if (resolved.errorCode) {
+        return {
+          approved: false,
+          reason: resolved.error,
+          reasonCode: resolved.errorCode,
+          rulesEvaluated,
+          trace: trace.finish(),
+        };
+      }
+      const policy = resolved.policy;
 
       if (!policy) {
         const approved = this.defaultPolicy === "allow";
@@ -443,6 +746,11 @@ export class PolicyEngine {
           rulesEvaluated,
           trace: trace.finish(),
         };
+      }
+
+      const windowResult = this.evaluatePolicyWindow(policy, opts);
+      if (windowResult) {
+        return { ...windowResult, rulesEvaluated, trace: trace.finish() };
       }
 
       for (let index = 0; index < policy.rules.length; index++) {
@@ -608,6 +916,8 @@ export class PolicyEngine {
           return this.evaluateBlocklist(rule as BlocklistRule, opts);
         case "asset_allowlist":
           return this.evaluateAssetAllowlist(rule as AssetAllowlistRule, opts);
+        case "payment":
+          return this.evaluatePaymentRule(rule as unknown as PaymentRule, opts);
         case "session_key":
           return this.evaluateSessionKey(rule as SessionKeyPolicyRule, opts);
         case "timebounds":
@@ -653,7 +963,16 @@ export class PolicyEngine {
    * tracking state, so it can be safely used for simulation.
    */
   evaluateWithDetails(opts: EvaluateOpts): EvaluateWithDetailsResult {
-    const policy = this.policies.get(opts.walletAddress);
+    const resolved = this.resolvePolicy(opts.walletAddress);
+    if (resolved.errorCode) {
+      return {
+        approved: false,
+        reason: resolved.error,
+        reasonCode: resolved.errorCode,
+        results: [],
+      };
+    }
+    const policy = resolved.policy;
 
     if (!policy) {
       const approved = this.defaultPolicy === "allow";
@@ -665,6 +984,11 @@ export class PolicyEngine {
         reasonCode: approved ? undefined : "NO_POLICY",
         results: [],
       };
+    }
+
+    const windowResult = this.evaluatePolicyWindow(policy, opts);
+    if (windowResult) {
+      return { ...windowResult, results: [] };
     }
 
     const results: RuleEvaluationResult[] = [];
@@ -725,6 +1049,8 @@ export class PolicyEngine {
           return this.evaluateVelocityDryRun(rule as VelocityRule, opts);
         case "spend_limit":
           return this.evaluateSpendLimitDryRun(rule as SpendLimit, opts);
+        case "payment":
+          return this.evaluatePaymentRule(rule as unknown as PaymentRule, opts);
         case "session_key":
           return this.evaluateSessionKeyDryRun(rule as SessionKeyPolicyRule, opts);
         default: {
@@ -883,7 +1209,7 @@ export class PolicyEngine {
     reasonCode?: PolicyReasonCode;
     remaining?: RuleEvaluationResult["remaining"];
   } {
-    const now = Date.now();
+    const now = this.getNow(opts);
     const expiryMs = rule.expiresAt < 1e11 ? rule.expiresAt * 1000 : rule.expiresAt;
 
     if (now > expiryMs) {
@@ -1160,6 +1486,28 @@ export class PolicyEngine {
       };
     }
 
+    const extended = rule as AssetAllowlistRule & {
+      allowedIssuers?: string[];
+      deniedIssuers?: string[];
+    };
+    const allowedIssuers = extended.allowedIssuers;
+    const deniedIssuers = extended.deniedIssuers;
+
+    if (allowedIssuers !== undefined && !Array.isArray(allowedIssuers)) {
+      return {
+        approved: false,
+        reason: "Asset allowlist rule has malformed allowedIssuers",
+        reasonCode: "MALFORMED_RULE",
+      };
+    }
+    if (deniedIssuers !== undefined && !Array.isArray(deniedIssuers)) {
+      return {
+        approved: false,
+        reason: "Asset allowlist rule has malformed deniedIssuers",
+        reasonCode: "MALFORMED_RULE",
+      };
+    }
+
     for (const op of this.getOperations(opts)) {
       let assets: Array<Asset | undefined> = [];
       if (op.type === "payment") {
@@ -1181,6 +1529,133 @@ export class PolicyEngine {
             reasonCode: "ASSET_NOT_ALLOWED",
           };
         }
+
+        const issuer = this.getAssetIssuer(asset);
+        if (issuer !== null) {
+          if (deniedIssuers && deniedIssuers.includes(issuer)) {
+            return {
+              approved: false,
+              reason: `Asset issuer ${issuer} is denied`,
+              reasonCode: "ASSET_ISSUER_DENIED",
+            };
+          }
+          if (allowedIssuers && allowedIssuers.length > 0 && !allowedIssuers.includes(issuer)) {
+            return {
+              approved: false,
+              reason: `Asset issuer ${issuer} is not on the issuer allowlist`,
+              reasonCode: "ASSET_ISSUER_NOT_ALLOWED",
+            };
+          }
+        } else if (allowedIssuers && allowedIssuers.length > 0) {
+          // Native assets have no issuer; when an issuer allowlist is
+          // configured, native assets fail closed unless explicitly allowed.
+          if (!allowedIssuers.includes("native")) {
+            return {
+              approved: false,
+              reason: `Asset ${identifier} has no issuer and is not on the issuer allowlist`,
+              reasonCode: "ASSET_ISSUER_NOT_ALLOWED",
+            };
+          }
+        }
+      }
+    }
+
+    return { approved: true };
+  }
+
+  /**
+   * Extract the issuer of an asset, or `null` for native assets.
+   */
+  private getAssetIssuer(asset: Asset | string | undefined | null): string | null {
+    try {
+      if (!asset) return null;
+      if (typeof asset === "string") {
+        const parts = asset.split(":");
+        return parts.length === 2 && parts[1] ? parts[1] : null;
+      }
+      if (typeof asset.isNative === "function" && asset.isNative()) {
+        return null;
+      }
+      return asset.issuer ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Evaluate a payment rule, including destination memo requirements.
+   *
+   * Memo semantics:
+   * - When `memoRequirement.required` is true, a transaction memo must be
+   *   present; otherwise `MEMO_REQUIRED` is returned.
+   * - When `memoRequirement.type` is set, the memo type must match; otherwise
+   *   `MEMO_TYPE_MISMATCH` is returned.
+   * - When `memoRequirement.maxLength` is set, the memo value must not exceed
+   *   it; otherwise `MEMO_TOO_LONG` is returned.
+   * - When `memoRequirement.pattern` is set, the memo value must match the
+   *   regular expression; otherwise `MEMO_PATTERN_MISMATCH` is returned.
+   */
+  private evaluatePaymentRule(rule: PaymentRule, opts: EvaluateOpts): EvaluateResult {
+    const requirement = rule.memoRequirement;
+    if (!requirement) {
+      return { approved: true };
+    }
+
+    const tx = opts?.transaction as unknown as
+      | { memo?: { type?: string; value?: unknown } | null }
+      | undefined;
+    const memo = tx?.memo ?? null;
+    const memoValue = memo?.value !== undefined && memo?.value !== null ? String(memo.value) : "";
+
+    if (requirement.required && (!memo || memoValue.length === 0)) {
+      return {
+        approved: false,
+        reason: "Transaction memo is required by policy",
+        reasonCode: "MEMO_REQUIRED",
+      };
+    }
+
+    if (!memo || memoValue.length === 0) {
+      return { approved: true };
+    }
+
+    if (requirement.type && memo.type !== requirement.type) {
+      return {
+        approved: false,
+        reason: `Memo type ${memo.type ?? "(none)"} does not match required type ${requirement.type}`,
+        reasonCode: "MEMO_TYPE_MISMATCH",
+      };
+    }
+
+    if (
+      typeof requirement.maxLength === "number" &&
+      Number.isFinite(requirement.maxLength) &&
+      memoValue.length > requirement.maxLength
+    ) {
+      return {
+        approved: false,
+        reason: `Memo length ${memoValue.length} exceeds maximum ${requirement.maxLength}`,
+        reasonCode: "MEMO_TOO_LONG",
+      };
+    }
+
+    if (requirement.pattern) {
+      let regex: RegExp;
+      try {
+        regex = new RegExp(requirement.pattern);
+      } catch {
+        return {
+          approved: false,
+          reason: "Memo requirement has a malformed pattern",
+          reasonCode: "MALFORMED_RULE",
+        };
+      }
+      if (!regex.test(memoValue)) {
+        return {
+          approved: false,
+          reason: "Memo does not match the required pattern",
+          reasonCode: "MEMO_PATTERN_MISMATCH",
+        };
       }
     }
 
@@ -1196,7 +1671,7 @@ export class PolicyEngine {
     opts: EvaluateOpts,
     record: boolean,
   ): EvaluateResult {
-    const now = Date.now();
+    const now = this.getNow(opts);
 
     if (!Number.isFinite(rule.expiresAt)) {
       return {
@@ -1379,7 +1854,16 @@ export class PolicyEngine {
    */
   evaluateAuthEntry(opts: EvaluateAuthEntryOpts): EvaluateResult & { rulesEvaluated: string[] } {
     const rulesEvaluated: string[] = [];
-    const policy = this.policies.get(opts.walletAddress);
+    const resolved = this.resolvePolicy(opts.walletAddress);
+    if (resolved.errorCode) {
+      return {
+        approved: false,
+        reason: resolved.error,
+        reasonCode: resolved.errorCode,
+        rulesEvaluated,
+      };
+    }
+    const policy = resolved.policy;
 
     if (!policy) {
       return {

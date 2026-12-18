@@ -95,15 +95,125 @@ function clonePolicy(policy: Policy): Policy {
   return JSON.parse(JSON.stringify(policy)) as Policy;
 }
 
+/**
+ * Optional policy fields introduced by activation/expiry windows (#645),
+ * inheritance (#646), issuer allowlists (#647) and memo requirements (#652).
+ * They are read/written defensively so older stored policies without them
+ * continue to load and round-trip unchanged.
+ */
+type OptionalPolicyFields = {
+  activationAt?: string | number | Date;
+  expiresAt?: string | number | Date;
+  parentId?: string;
+  overrides?: unknown;
+  allowedIssuers?: unknown;
+  issuerAllowlist?: unknown;
+  memoRequired?: unknown;
+  memoRequirement?: unknown;
+  requireMemo?: unknown;
+  memo?: unknown;
+};
+
+function toIsoOrUndefined(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? undefined : value.toISOString();
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? new Date(value).toISOString() : undefined;
+  }
+  if (typeof value === "string") {
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? undefined : parsed.toISOString();
+  }
+  return undefined;
+}
+
+function copyOptionalFields(source: unknown, target: Record<string, unknown>): void {
+  if (!source || typeof source !== "object") return;
+  const src = source as Record<string, unknown>;
+  const keys: Array<keyof OptionalPolicyFields> = [
+    "activationAt",
+    "expiresAt",
+    "parentId",
+    "overrides",
+    "allowedIssuers",
+    "issuerAllowlist",
+    "memoRequired",
+    "memoRequirement",
+    "requireMemo",
+    "memo",
+  ];
+  for (const key of keys) {
+    if (src[key] !== undefined) {
+      target[key] = JSON.parse(JSON.stringify(src[key]));
+    }
+  }
+}
+
 function toExport(policy: Policy): PolicyExport {
   const createdAt =
     policy.createdAt instanceof Date ? policy.createdAt.toISOString() : String(policy.createdAt);
-  return {
+  const cloned = clonePolicy(policy);
+  const exported: PolicyExport & Record<string, unknown> = {
     walletId: policy.walletId,
     version: typeof policy.version === "number" ? policy.version : 1,
     createdAt,
-    rules: clonePolicy(policy).rules,
+    rules: cloned.rules,
   };
+  copyOptionalFields(cloned, exported as Record<string, unknown>);
+  return exported;
+}
+
+function validateOptionalPolicyFields(obj: Record<string, unknown>, issues: string[]): void {
+  const activationAt = toIsoOrUndefined(obj.activationAt);
+  const expiresAt = toIsoOrUndefined(obj.expiresAt);
+  if (obj.activationAt !== undefined && activationAt === undefined) {
+    issues.push("activationAt must be a valid date");
+  }
+  if (obj.expiresAt !== undefined && expiresAt === undefined) {
+    issues.push("expiresAt must be a valid date");
+  }
+  if (activationAt && expiresAt && new Date(expiresAt).getTime() <= new Date(activationAt).getTime()) {
+    issues.push("expiresAt must be after activationAt");
+  }
+  if (obj.parentId !== undefined) {
+    if (typeof obj.parentId !== "string" || !obj.parentId.trim()) {
+      issues.push("parentId must be a non-empty string");
+    } else if (obj.walletId !== undefined && obj.parentId === obj.walletId) {
+      issues.push("parentId must not reference the policy itself");
+    }
+  }
+  if (obj.overrides !== undefined) {
+    if (!obj.overrides || typeof obj.overrides !== "object" || Array.isArray(obj.overrides)) {
+      issues.push("overrides must be an object");
+    }
+  }
+  for (const key of ["allowedIssuers", "issuerAllowlist"] as const) {
+    const value = obj[key];
+    if (value === undefined) continue;
+    if (!Array.isArray(value) || value.some((v) => typeof v !== "string" || !v.trim())) {
+      issues.push(`${key} must be an array of non-empty strings`);
+    }
+  }
+  for (const key of ["memoRequired", "requireMemo"] as const) {
+    const value = obj[key];
+    if (value !== undefined && typeof value !== "boolean") {
+      issues.push(`${key} must be a boolean`);
+    }
+  }
+  if (obj.memoRequirement !== undefined) {
+    const value = obj.memoRequirement;
+    if (typeof value !== "boolean" && (typeof value !== "object" || value === null || Array.isArray(value))) {
+      issues.push("memoRequirement must be a boolean or object");
+    }
+  }
+  if (obj.memo !== undefined) {
+    const value = obj.memo;
+    if (typeof value !== "boolean" && (typeof value !== "object" || value === null || Array.isArray(value))) {
+      issues.push("memo must be a boolean or object");
+    }
+  }
 }
 
 /**
@@ -141,15 +251,18 @@ function fromExport(data: unknown): Policy {
       }
     }
   }
+  validateOptionalPolicyFields(obj, issues);
   if (issues.length > 0) {
     throw new PolicyImportValidationError(issues);
   }
-  return {
+  const policy: Policy & Record<string, unknown> = {
     walletId: (obj.walletId as string).trim(),
     version: typeof obj.version === "number" ? obj.version : 1,
     createdAt,
     rules: obj.rules as Policy["rules"],
   };
+  copyOptionalFields(obj, policy as Record<string, unknown>);
+  return policy;
 }
 
 function parseImportPayload(json: string | unknown): unknown {
@@ -176,6 +289,26 @@ export class InMemoryPolicyStore implements PolicyStore {
 
   async getPolicy(walletId: string): Promise<Policy | null> {
     return this.policies.get(walletId) ?? null;
+  }
+
+  /**
+   * Resolves a policy together with its inheritance chain (#646). The chain is
+   * ordered from the most specific policy to the root ancestor. Cycles are
+   * detected and truncated so lookup always terminates.
+   */
+  async resolvePolicyChain(walletId: string): Promise<Policy[]> {
+    const chain: Policy[] = [];
+    const seen = new Set<string>();
+    let currentId: string | undefined = walletId;
+    while (currentId && !seen.has(currentId)) {
+      seen.add(currentId);
+      const policy = this.policies.get(currentId);
+      if (!policy) break;
+      chain.push(policy);
+      const parentId = (policy as Policy & { parentId?: unknown }).parentId;
+      currentId = typeof parentId === "string" && parentId.trim() ? parentId : undefined;
+    }
+    return chain;
   }
 
   async listPolicies(): Promise<Policy[]> {
@@ -277,6 +410,15 @@ export class InMemoryPolicyStore implements PolicyStore {
     const validation = validatePolicyRules(policy.rules);
     if (!validation.valid) {
       throw new PolicyImportValidationError(validation.errors);
+    }
+    const parentId = (policy as Policy & { parentId?: unknown }).parentId;
+    if (typeof parentId === "string" && parentId.trim()) {
+      const chain = await this.resolvePolicyChain(parentId);
+      if (chain.some((p) => p.walletId === policy.walletId)) {
+        throw new PolicyImportValidationError([
+          `parentId ${parentId} creates an inheritance cycle`,
+        ]);
+      }
     }
     await this.savePolicy(policy, author);
     emitPolicyAudit({
@@ -426,6 +568,26 @@ export class FilePolicyStore implements PolicyStore {
     return this.policies.get(walletId) ?? null;
   }
 
+  /**
+   * Resolves a policy together with its inheritance chain (#646), ordered from
+   * the most specific policy to the root ancestor. Cycles are detected and
+   * truncated so lookup always terminates.
+   */
+  async resolvePolicyChain(walletId: string): Promise<Policy[]> {
+    const chain: Policy[] = [];
+    const seen = new Set<string>();
+    let currentId: string | undefined = walletId;
+    while (currentId && !seen.has(currentId)) {
+      seen.add(currentId);
+      const policy = this.policies.get(currentId);
+      if (!policy) break;
+      chain.push(policy);
+      const parentId = (policy as Policy & { parentId?: unknown }).parentId;
+      currentId = typeof parentId === "string" && parentId.trim() ? parentId : undefined;
+    }
+    return chain;
+  }
+
   async listPolicies(): Promise<Policy[]> {
     return Array.from(this.policies.values());
   }
@@ -527,6 +689,15 @@ export class FilePolicyStore implements PolicyStore {
     const validation = validatePolicyRules(policy.rules);
     if (!validation.valid) {
       throw new PolicyImportValidationError(validation.errors);
+    }
+    const parentId = (policy as Policy & { parentId?: unknown }).parentId;
+    if (typeof parentId === "string" && parentId.trim()) {
+      const chain = await this.resolvePolicyChain(parentId);
+      if (chain.some((p) => p.walletId === policy.walletId)) {
+        throw new PolicyImportValidationError([
+          `parentId ${parentId} creates an inheritance cycle`,
+        ]);
+      }
     }
     await this.savePolicy(policy, author);
     emitPolicyAudit({
@@ -779,6 +950,26 @@ export class RedisPolicyStore implements PolicyStore {
     }
   }
 
+  /**
+   * Resolves a policy together with its inheritance chain (#646), ordered from
+   * the most specific policy to the root ancestor. Cycles are detected and
+   * truncated so lookup always terminates.
+   */
+  async resolvePolicyChain(walletId: string): Promise<Policy[]> {
+    const chain: Policy[] = [];
+    const seen = new Set<string>();
+    let currentId: string | undefined = walletId;
+    while (currentId && !seen.has(currentId)) {
+      seen.add(currentId);
+      const policy = await this.getPolicy(currentId);
+      if (!policy) break;
+      chain.push(policy);
+      const parentId = (policy as Policy & { parentId?: unknown }).parentId;
+      currentId = typeof parentId === "string" && parentId.trim() ? parentId : undefined;
+    }
+    return chain;
+  }
+
   async listPolicies(): Promise<Policy[]> {
     const keys = await this.redis.keys(`${this.keyPrefix}policy:*`);
     const policies: Policy[] = [];
@@ -907,6 +1098,15 @@ export class RedisPolicyStore implements PolicyStore {
     const validation = validatePolicyRules(policy.rules);
     if (!validation.valid) {
       throw new PolicyImportValidationError(validation.errors);
+    }
+    const parentId = (policy as Policy & { parentId?: unknown }).parentId;
+    if (typeof parentId === "string" && parentId.trim()) {
+      const chain = await this.resolvePolicyChain(parentId);
+      if (chain.some((p) => p.walletId === policy.walletId)) {
+        throw new PolicyImportValidationError([
+          `parentId ${parentId} creates an inheritance cycle`,
+        ]);
+      }
     }
     await this.savePolicy(policy, author);
     emitPolicyAudit({

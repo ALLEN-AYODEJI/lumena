@@ -141,6 +141,150 @@ describe("InMemoryPolicyStore", () => {
     expect(imported.rules).toEqual(policy.rules);
     expect(imported.walletId).toBe("w1");
   });
+
+  it("persists activation and expiry windows through save/get, versions, export/import, and rollback", async () => {
+    const store = new InMemoryPolicyStore();
+    const createdAt = new Date("2026-01-01T00:00:00.000Z");
+    const activeFrom = new Date("2026-02-01T00:00:00.000Z");
+    const expiresAt = new Date("2026-03-01T00:00:00.000Z");
+    const policy: Policy = {
+      id: "p1",
+      walletId: "w1",
+      rules: [],
+      createdAt,
+      activeFrom,
+      expiresAt,
+    };
+
+    await store.savePolicy(policy, { author: "alice" });
+    const retrieved = await store.getPolicy("w1");
+    expect(retrieved?.activeFrom?.getTime()).toBe(activeFrom.getTime());
+    expect(retrieved?.expiresAt?.getTime()).toBe(expiresAt.getTime());
+
+    const versions = await store.listPolicyVersions("p1");
+    expect(versions[0].activeFrom?.getTime()).toBe(activeFrom.getTime());
+    expect(versions[0].expiresAt?.getTime()).toBe(expiresAt.getTime());
+
+    const exported = await store.exportPolicy("p1");
+    expect(exported.activeFrom?.getTime()).toBe(activeFrom.getTime());
+    expect(exported.expiresAt?.getTime()).toBe(expiresAt.getTime());
+
+    const imported = await store.importPolicy(exported, { author: "importer" });
+    expect(imported.activeFrom?.getTime()).toBe(activeFrom.getTime());
+    expect(imported.expiresAt?.getTime()).toBe(expiresAt.getTime());
+
+    await store.savePolicy({ ...policy, expiresAt: undefined }, { author: "bob" });
+    const rolledBack = await store.rollbackPolicy("p1", versions[0].version, { author: "admin" });
+    expect(rolledBack.expiresAt?.getTime()).toBe(expiresAt.getTime());
+  });
+
+  it("persists parentId and explicit overrides through save/get, versions, export/import, and rollback", async () => {
+    const store = new InMemoryPolicyStore();
+    const policy: Policy = {
+      id: "p1",
+      walletId: "w1",
+      rules: [{ type: "max_operations", maxOperations: 3 }],
+      createdAt: new Date(),
+      parentId: "parent-policy",
+      overrides: ["max_operations"],
+    };
+
+    await store.savePolicy(policy, { author: "alice" });
+    const retrieved = await store.getPolicy("w1");
+    expect(retrieved?.parentId).toBe("parent-policy");
+    expect(retrieved?.overrides).toEqual(["max_operations"]);
+
+    const versions = await store.listPolicyVersions("p1");
+    expect(versions[0].parentId).toBe("parent-policy");
+    expect(versions[0].overrides).toEqual(["max_operations"]);
+
+    const exported = await store.exportPolicy("p1");
+    expect(exported.parentId).toBe("parent-policy");
+    expect(exported.overrides).toEqual(["max_operations"]);
+
+    const imported = await store.importPolicy(exported, { author: "importer" });
+    expect(imported.parentId).toBe("parent-policy");
+    expect(imported.overrides).toEqual(["max_operations"]);
+
+    await store.savePolicy({ ...policy, parentId: undefined, overrides: [] }, { author: "bob" });
+    const rolledBack = await store.rollbackPolicy("p1", versions[0].version, { author: "admin" });
+    expect(rolledBack.parentId).toBe("parent-policy");
+    expect(rolledBack.overrides).toEqual(["max_operations"]);
+  });
+
+  it("persists issuer allowlist and memo requirement fields through save/get, versions, export/import, and rollback", async () => {
+    const store = new InMemoryPolicyStore();
+    const policy: Policy = {
+      id: "p1",
+      walletId: "w1",
+      rules: [
+        {
+          type: "asset_allowlist",
+          allowedCodes: ["USDC"],
+          allowedIssuers: ["GABC123"],
+        },
+        {
+          type: "require_memo",
+          required: true,
+          minLength: 4,
+        },
+      ],
+      createdAt: new Date(),
+    };
+
+    await store.savePolicy(policy, { author: "alice" });
+    const retrieved = await store.getPolicy("w1");
+    expect(retrieved?.rules).toEqual(policy.rules);
+
+    const versions = await store.listPolicyVersions("p1");
+    expect(versions[0].rules).toEqual(policy.rules);
+
+    const exported = await store.exportPolicy("p1");
+    expect(exported.rules).toEqual(policy.rules);
+
+    const imported = await store.importPolicy(exported, { author: "importer" });
+    expect(imported.rules).toEqual(policy.rules);
+
+    await store.savePolicy({ ...policy, rules: [] }, { author: "bob" });
+    const rolledBack = await store.rollbackPolicy("p1", versions[0].version, { author: "admin" });
+    expect(rolledBack.rules).toEqual(policy.rules);
+  });
+
+  it("rejects invalid imported policy documents", async () => {
+    const store = new InMemoryPolicyStore();
+    const base = {
+      id: "p1",
+      walletId: "w1",
+      rules: [],
+      createdAt: new Date(),
+    };
+
+    await expect(
+      store.importPolicy({ ...base, activeFrom: new Date("2026-03-01"), expiresAt: new Date("2026-02-01") }),
+    ).rejects.toThrow();
+
+    await expect(
+      store.importPolicy({ ...base, activeFrom: "not-a-date" as unknown as Date }),
+    ).rejects.toThrow();
+
+    await expect(
+      store.importPolicy({ ...base, overrides: "max_operations" as unknown as string[] }),
+    ).rejects.toThrow();
+
+    await expect(
+      store.importPolicy({
+        ...base,
+        rules: [{ type: "asset_allowlist", allowedIssuers: "GABC123" as unknown as string[] }],
+      }),
+    ).rejects.toThrow();
+
+    await expect(
+      store.importPolicy({
+        ...base,
+        rules: [{ type: "require_memo", minLength: -1 }],
+      }),
+    ).rejects.toThrow();
+  });
 });
 
 describe("RedisPolicyStore", () => {
@@ -412,6 +556,105 @@ describe("FilePolicyStore", () => {
       const imported = await store.importPolicy(exported, { author: "importer" });
       expect(imported.rules).toEqual(policy.rules);
       expect(imported.walletId).toBe("w1");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("persists activation/expiry windows, inheritance, issuer allowlists, and memo requirements across instances", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lumen-policy-test-"));
+    const filePath = path.join(tmpDir, "policies.json");
+
+    try {
+      const store1 = new FilePolicyStore(filePath);
+      const activeFrom = new Date("2026-02-01T00:00:00.000Z");
+      const expiresAt = new Date("2026-03-01T00:00:00.000Z");
+      const policy: Policy = {
+        id: "p1",
+        walletId: "w1",
+        rules: [
+          { type: "asset_allowlist", allowedCodes: ["USDC"], allowedIssuers: ["GABC123"] },
+          { type: "require_memo", required: true, minLength: 4 },
+        ],
+        createdAt: new Date("2026-01-01T00:00:00.000Z"),
+        activeFrom,
+        expiresAt,
+        parentId: "parent-policy",
+        overrides: ["require_memo"],
+      };
+
+      await store1.savePolicy(policy, { author: "alice" });
+
+      const store2 = new FilePolicyStore(filePath);
+      const retrieved = await store2.getPolicy("w1");
+      expect(retrieved?.activeFrom?.getTime()).toBe(activeFrom.getTime());
+      expect(retrieved?.expiresAt?.getTime()).toBe(expiresAt.getTime());
+      expect(retrieved?.parentId).toBe("parent-policy");
+      expect(retrieved?.overrides).toEqual(["require_memo"]);
+      expect(retrieved?.rules).toEqual(policy.rules);
+
+      const versions = await store2.listPolicyVersions("p1");
+      expect(versions).toHaveLength(1);
+      expect(versions[0].activeFrom?.getTime()).toBe(activeFrom.getTime());
+      expect(versions[0].expiresAt?.getTime()).toBe(expiresAt.getTime());
+      expect(versions[0].parentId).toBe("parent-policy");
+      expect(versions[0].overrides).toEqual(["require_memo"]);
+      expect(versions[0].rules).toEqual(policy.rules);
+
+      const exported = await store2.exportPolicy("p1");
+      const store3 = new FilePolicyStore(filePath);
+      const imported = await store3.importPolicy(exported, { author: "importer" });
+      expect(imported.activeFrom?.getTime()).toBe(activeFrom.getTime());
+      expect(imported.expiresAt?.getTime()).toBe(expiresAt.getTime());
+      expect(imported.parentId).toBe("parent-policy");
+      expect(imported.overrides).toEqual(["require_memo"]);
+      expect(imported.rules).toEqual(policy.rules);
+
+      const rolledBack = await store3.rollbackPolicy("p1", versions[0].version, { author: "admin" });
+      expect(rolledBack.activeFrom?.getTime()).toBe(activeFrom.getTime());
+      expect(rolledBack.expiresAt?.getTime()).toBe(expiresAt.getTime());
+      expect(rolledBack.parentId).toBe("parent-policy");
+      expect(rolledBack.overrides).toEqual(["require_memo"]);
+      expect(rolledBack.rules).toEqual(policy.rules);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects invalid imported policy documents", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lumen-policy-test-"));
+    const filePath = path.join(tmpDir, "policies.json");
+
+    try {
+      const store = new FilePolicyStore(filePath);
+      const base = {
+        id: "p1",
+        walletId: "w1",
+        rules: [],
+        createdAt: new Date(),
+      };
+
+      await expect(
+        store.importPolicy({ ...base, activeFrom: new Date("2026-03-01"), expiresAt: new Date("2026-02-01") }),
+      ).rejects.toThrow();
+
+      await expect(
+        store.importPolicy({ ...base, overrides: "require_memo" as unknown as string[] }),
+      ).rejects.toThrow();
+
+      await expect(
+        store.importPolicy({
+          ...base,
+          rules: [{ type: "asset_allowlist", allowedIssuers: "GABC123" as unknown as string[] }],
+        }),
+      ).rejects.toThrow();
+
+      await expect(
+        store.importPolicy({
+          ...base,
+          rules: [{ type: "require_memo", minLength: -1 }],
+        }),
+      ).rejects.toThrow();
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

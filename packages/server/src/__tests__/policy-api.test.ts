@@ -453,4 +453,228 @@ describe("Policy API", () => {
     expect(imported.walletId).toBe(importWalletId);
     expect(imported.rules).toEqual(rules);
   });
+
+  it("round-trips activation and expiry windows and rejects invalid windows", async () => {
+    const walletId = Keypair.random().publicKey();
+    const activationTime = "2030-01-01T00:00:00.000Z";
+    const expiryTime = "2030-12-31T23:59:59.000Z";
+    const createResponse = await fetch(`${baseUrl}/policy`, {
+      method: "POST",
+      headers: authHeaders("admin"),
+      body: JSON.stringify({
+        walletId,
+        rules: [{ type: "max_operations", maxOperations: 2 }],
+        activationTime,
+        expiryTime,
+      }),
+    });
+    expect(createResponse.status).toBe(201);
+    const createdPolicy = await createResponse.json();
+    expect(createdPolicy.activationTime).toBe(activationTime);
+    expect(createdPolicy.expiryTime).toBe(expiryTime);
+
+    const updateResponse = await fetch(`${baseUrl}/policy/${walletId}`, {
+      method: "PUT",
+      headers: { ...authHeaders("admin"), "If-Match": "1" },
+      body: JSON.stringify({
+        walletId,
+        rules: [{ type: "max_operations", maxOperations: 3 }],
+        activationTime,
+        expiryTime: "2031-01-01T00:00:00.000Z",
+      }),
+    });
+    expect(updateResponse.status).toBe(200);
+    const updatedPolicy = await updateResponse.json();
+    expect(updatedPolicy.activationTime).toBe(activationTime);
+    expect(updatedPolicy.expiryTime).toBe("2031-01-01T00:00:00.000Z");
+
+    const badTimestampResponse = await fetch(`${baseUrl}/policy`, {
+      method: "POST",
+      headers: authHeaders("admin"),
+      body: JSON.stringify({
+        walletId: Keypair.random().publicKey(),
+        rules: [{ type: "max_operations", maxOperations: 2 }],
+        activationTime: "not-a-timestamp",
+      }),
+    });
+    expect(badTimestampResponse.status).toBe(400);
+
+    const invertedWindowResponse = await fetch(`${baseUrl}/policy`, {
+      method: "POST",
+      headers: authHeaders("admin"),
+      body: JSON.stringify({
+        walletId: Keypair.random().publicKey(),
+        rules: [{ type: "max_operations", maxOperations: 2 }],
+        activationTime: expiryTime,
+        expiryTime: activationTime,
+      }),
+    });
+    expect(invertedWindowResponse.status).toBe(400);
+  });
+
+  it("round-trips parent inheritance with explicit overrides and rejects invalid parents", async () => {
+    const parentWalletId = Keypair.random().publicKey();
+    const parentResponse = await fetch(`${baseUrl}/policy`, {
+      method: "POST",
+      headers: authHeaders("admin"),
+      body: JSON.stringify({
+        walletId: parentWalletId,
+        rules: [{ type: "max_operations", maxOperations: 2 }],
+      }),
+    });
+    expect(parentResponse.status).toBe(201);
+    const parentPolicy = await parentResponse.json();
+
+    const childWalletId = Keypair.random().publicKey();
+    const childResponse = await fetch(`${baseUrl}/policy`, {
+      method: "POST",
+      headers: authHeaders("admin"),
+      body: JSON.stringify({
+        walletId: childWalletId,
+        parentId: parentPolicy.id,
+        rules: [{ type: "max_operations", maxOperations: 5 }],
+        overrides: { max_operations: 5 },
+      }),
+    });
+    expect(childResponse.status).toBe(201);
+    const childPolicy = await childResponse.json();
+    expect(childPolicy.parentId).toBe(parentPolicy.id);
+    expect(childPolicy.overrides).toEqual({ max_operations: 5 });
+
+    const updateResponse = await fetch(`${baseUrl}/policy/${childWalletId}`, {
+      method: "PUT",
+      headers: { ...authHeaders("admin"), "If-Match": "1" },
+      body: JSON.stringify({
+        walletId: childWalletId,
+        parentId: parentPolicy.id,
+        rules: [{ type: "max_operations", maxOperations: 7 }],
+        overrides: { max_operations: 7 },
+      }),
+    });
+    expect(updateResponse.status).toBe(200);
+    const updatedChild = await updateResponse.json();
+    expect(updatedChild.parentId).toBe(parentPolicy.id);
+    expect(updatedChild.overrides).toEqual({ max_operations: 7 });
+
+    const invalidParentResponse = await fetch(`${baseUrl}/policy`, {
+      method: "POST",
+      headers: authHeaders("admin"),
+      body: JSON.stringify({
+        walletId: Keypair.random().publicKey(),
+        parentId: "does-not-exist",
+        rules: [{ type: "max_operations", maxOperations: 2 }],
+      }),
+    });
+    expect(invalidParentResponse.status).toBe(400);
+  });
+
+  it("round-trips asset issuer allowlists and rejects invalid issuer addresses", async () => {
+    const walletId = Keypair.random().publicKey();
+    const issuer = Keypair.random().publicKey();
+    const rules = [
+      {
+        type: "asset_allowlist",
+        allowedCodes: ["USDC"],
+        allowedIssuers: [issuer],
+      },
+    ];
+    const createResponse = await fetch(`${baseUrl}/policy`, {
+      method: "POST",
+      headers: authHeaders("admin"),
+      body: JSON.stringify({ walletId, rules }),
+    });
+    expect(createResponse.status).toBe(201);
+    const createdPolicy = await createResponse.json();
+    expect(createdPolicy.rules).toEqual(rules);
+
+    const updateResponse = await fetch(`${baseUrl}/policy/${walletId}`, {
+      method: "PUT",
+      headers: { ...authHeaders("admin"), "If-Match": "1" },
+      body: JSON.stringify({
+        walletId,
+        rules: [
+          {
+            type: "asset_allowlist",
+            allowedCodes: ["USDC", "EURC"],
+            allowedIssuers: [issuer],
+          },
+        ],
+      }),
+    });
+    expect(updateResponse.status).toBe(200);
+    const updatedPolicy = await updateResponse.json();
+    expect(updatedPolicy.rules[0].allowedIssuers).toEqual([issuer]);
+
+    const invalidIssuerResponse = await fetch(`${baseUrl}/policy`, {
+      method: "POST",
+      headers: authHeaders("admin"),
+      body: JSON.stringify({
+        walletId: Keypair.random().publicKey(),
+        rules: [
+          {
+            type: "asset_allowlist",
+            allowedCodes: ["USDC"],
+            allowedIssuers: ["not-a-valid-issuer"],
+          },
+        ],
+      }),
+    });
+    expect(invalidIssuerResponse.status).toBe(400);
+  });
+
+  it("round-trips destination memo requirements and rejects malformed memo config", async () => {
+    const walletId = Keypair.random().publicKey();
+    const rules = [
+      {
+        type: "destination_memo",
+        required: true,
+        allowedValues: ["invoice-123"],
+        maxLength: 64,
+      },
+    ];
+    const createResponse = await fetch(`${baseUrl}/policy`, {
+      method: "POST",
+      headers: authHeaders("admin"),
+      body: JSON.stringify({ walletId, rules }),
+    });
+    expect(createResponse.status).toBe(201);
+    const createdPolicy = await createResponse.json();
+    expect(createdPolicy.rules).toEqual(rules);
+
+    const updateResponse = await fetch(`${baseUrl}/policy/${walletId}`, {
+      method: "PUT",
+      headers: { ...authHeaders("admin"), "If-Match": "1" },
+      body: JSON.stringify({
+        walletId,
+        rules: [
+          {
+            type: "destination_memo",
+            required: true,
+            allowedValues: ["invoice-456"],
+            maxLength: 32,
+          },
+        ],
+      }),
+    });
+    expect(updateResponse.status).toBe(200);
+    const updatedPolicy = await updateResponse.json();
+    expect(updatedPolicy.rules[0].allowedValues).toEqual(["invoice-456"]);
+    expect(updatedPolicy.rules[0].maxLength).toBe(32);
+
+    const malformedMemoResponse = await fetch(`${baseUrl}/policy`, {
+      method: "POST",
+      headers: authHeaders("admin"),
+      body: JSON.stringify({
+        walletId: Keypair.random().publicKey(),
+        rules: [
+          {
+            type: "destination_memo",
+            required: "yes",
+            maxLength: -1,
+          },
+        ],
+      }),
+    });
+    expect(malformedMemoResponse.status).toBe(400);
+  });
 });

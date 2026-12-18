@@ -1283,6 +1283,12 @@ components:
         - windowMinutes
     AllowlistRule:
       type: object
+      description: >
+        Restricts destinations and/or assets. Asset-code restrictions
+        (`allowedAssets`/`deniedAssets`) may be combined with asset issuer
+        allowlists/denylists (`allowedIssuers`/`deniedIssuers`). When both an
+        asset code and an issuer list are configured, an asset must satisfy
+        both. Denylists take precedence over allowlists.
       properties:
         type:
           type: string
@@ -1292,9 +1298,72 @@ components:
           items:
             type: string
           example: ["GCB2..."]
+        allowedAssets:
+          type: array
+          description: Asset codes permitted by this rule. Omit to allow any asset code.
+          items:
+            type: string
+          example: ["USDC", "XLM"]
+        deniedAssets:
+          type: array
+          description: Asset codes explicitly rejected by this rule. Takes precedence over `allowedAssets`.
+          items:
+            type: string
+          example: ["SHIB"]
+        allowedIssuers:
+          type: array
+          description: >
+            Stellar account addresses of asset issuers permitted by this rule.
+            Omit to allow any issuer. Native XLM has no issuer and is unaffected
+            by issuer restrictions.
+          items:
+            type: string
+          example: ["GAD7654..."]
+        deniedIssuers:
+          type: array
+          description: >
+            Stellar account addresses of asset issuers explicitly rejected by
+            this rule. Takes precedence over `allowedIssuers`.
+          items:
+            type: string
+          example: ["GCB2..."]
       required:
         - type
-        - destinations
+    MemoRequirementRule:
+      type: object
+      description: >
+        Requires payment transactions to carry a destination memo. When
+        `required` is true, transactions without a memo (or with a memo that
+        fails the configured constraints) are denied with
+        `MEMO_REQUIRED_MISSING` or `MEMO_REQUIREMENT_NOT_MET`.
+      properties:
+        type:
+          type: string
+          enum: [memo_requirement]
+        required:
+          type: boolean
+          default: true
+          description: Whether a memo is mandatory. Defaults to true.
+          example: true
+        allowedTypes:
+          type: array
+          description: Permitted memo types. Omit to allow any memo type.
+          items:
+            type: string
+            enum: [text, id, hash, return]
+          example: ["text", "id"]
+        maxLength:
+          type: integer
+          minimum: 1
+          description: Maximum memo length in characters/bytes. Omit for no limit.
+          example: 28
+        pattern:
+          type: string
+          description: Optional regular expression the memo value must match.
+          example: "^INV-[0-9]+$"
+      required:
+        - type
+        - required
     MaxOperationsRule:
       type: object
       properties:
@@ -1350,6 +1419,41 @@ components:
           type: array
           items:
             type: object
+        parentId:
+          type: string
+          nullable: true
+          description: >
+            Optional ID of the parent policy this policy inherits from. Rules
+            are resolved parent-first, with this policy's own rules and
+            `overrides` taking precedence.
+          example: 550e8400-e29b-41d4-a716-446655440000
+        overrides:
+          type: array
+          description: >
+            Explicit rule overrides applied on top of inherited rules. An
+            override replaces the inherited rule of the same `type`; entries
+            here always win over inherited rules.
+          items:
+            type: object
+        activationAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: >
+            Timestamp at which the policy becomes active. Before this instant
+            the policy is inactive and transactions are denied with
+            `POLICY_NOT_ACTIVE`. Omit for immediate activation.
+          example: "2024-05-01T00:00:00.000Z"
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: >
+            Timestamp at which the policy expires. At or after this instant the
+            policy is expired and transactions are denied with
+            `POLICY_EXPIRED`. Must be later than `activationAt` when both are
+            set. Omit for no expiry.
+          example: "2024-06-01T00:00:00.000Z"
         createdAt:
           type: string
           format: date-time
@@ -1377,6 +1481,25 @@ components:
           type: array
           items:
             type: object
+        parentId:
+          type: string
+          nullable: true
+          description: Optional ID of the parent policy this version inherits from.
+        overrides:
+          type: array
+          description: Explicit rule overrides applied on top of inherited rules.
+          items:
+            type: object
+        activationAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Timestamp at which the policy becomes active.
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Timestamp at which the policy expires.
         author:
           type: string
           description: Identifier of the actor that created this version.
@@ -1404,6 +1527,12 @@ components:
         - SPEND_LIMIT_DAILY_EXCEEDED
         - VELOCITY_LIMIT_EXCEEDED
         - DESTINATION_NOT_ALLOWED
+        - ASSET_NOT_ALLOWED
+        - ASSET_ISSUER_NOT_ALLOWED
+        - MEMO_REQUIRED_MISSING
+        - MEMO_REQUIREMENT_NOT_MET
+        - POLICY_NOT_ACTIVE
+        - POLICY_EXPIRED
         - MAX_OPERATIONS_EXCEEDED
         - CONTRACT_NOT_ALLOWED
         - CONTRACT_METHOD_NOT_ALLOWED
@@ -1412,6 +1541,26 @@ components:
         - INVALID_TRANSACTION
         - EVALUATION_ERROR
       example: SPEND_LIMIT_PER_TX_EXCEEDED
+      x-enum-descriptions:
+        POLICY_ALLOWED: Transaction satisfied all applicable policy rules.
+        POLICY_NOT_FOUND: No policy is configured for the wallet.
+        SPEND_LIMIT_PER_TX_EXCEEDED: A single transaction exceeded the per-transaction spend limit.
+        SPEND_LIMIT_DAILY_EXCEEDED: The daily spend limit was exceeded.
+        VELOCITY_LIMIT_EXCEEDED: The transaction velocity limit was exceeded within the configured window.
+        DESTINATION_NOT_ALLOWED: The destination address is not permitted by the allowlist rule.
+        ASSET_NOT_ALLOWED: The asset code is not permitted by the allowlist rule's asset restrictions.
+        ASSET_ISSUER_NOT_ALLOWED: The asset issuer is not permitted by the allowlist rule's issuer allowlist/denylist.
+        MEMO_REQUIRED_MISSING: The policy requires a destination memo but the transaction has none.
+        MEMO_REQUIREMENT_NOT_MET: The destination memo does not satisfy the configured type, length, or pattern constraints.
+        POLICY_NOT_ACTIVE: The policy's activation window has not started yet.
+        POLICY_EXPIRED: The policy's expiry window has passed.
+        MAX_OPERATIONS_EXCEEDED: The transaction contains more operations than permitted.
+        CONTRACT_NOT_ALLOWED: The Soroban contract is not in the contract allowlist.
+        CONTRACT_METHOD_NOT_ALLOWED: The Soroban contract method is not permitted.
+        SIMULATION_FAILED: Soroban simulation failed.
+        SIMULATION_RESOURCE_LIMIT_EXCEEDED: Soroban simulation exceeded the configured resource policy.
+        INVALID_TRANSACTION: The transaction envelope could not be parsed or validated.
+        EVALUATION_ERROR: An unexpected error occurred during policy evaluation.
     RuleEvaluationResult:
       type: object
       description: Outcome of a dry-run policy evaluation. No state is mutated.
@@ -1479,6 +1628,26 @@ components:
               - $ref: '#/components/schemas/AllowlistRule'
               - $ref: '#/components/schemas/MaxOperationsRule'
               - $ref: '#/components/schemas/ContractAllowlistRule'
+              - $ref: '#/components/schemas/MemoRequirementRule'
+        parentId:
+          type: string
+          nullable: true
+          description: Optional ID of the parent policy this policy inherits from.
+        overrides:
+          type: array
+          description: Explicit rule overrides applied on top of inherited rules.
+          items:
+            type: object
+        activationAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Timestamp at which the policy becomes active.
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Timestamp at which the policy expires.
         exportedAt:
           type: string
           format: date-time
@@ -1509,6 +1678,26 @@ components:
               - $ref: '#/components/schemas/AllowlistRule'
               - $ref: '#/components/schemas/MaxOperationsRule'
               - $ref: '#/components/schemas/ContractAllowlistRule'
+              - $ref: '#/components/schemas/MemoRequirementRule'
+        parentId:
+          type: string
+          nullable: true
+          description: Optional ID of the parent policy this policy inherits from.
+        overrides:
+          type: array
+          description: Explicit rule overrides applied on top of inherited rules.
+          items:
+            type: object
+        activationAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Timestamp at which the policy becomes active.
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Timestamp at which the policy expires.
       required:
         - walletId
         - rules
